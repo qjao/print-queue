@@ -1,0 +1,23 @@
+{
+  "store": "your-store",
+  "client_id": "",
+  "client_secret": "",
+  "models_folder": "/models",
+  "slicer": "http://bambustudio:8770",
+  "studio": "https://your-server:3001/",
+  "timezone": "Europe/London",
+  "printer": {"address": "192.168.1.50", "serial": "", "access_code": ""},
+  "discord": {"token": "", "channel": ""},
+  "short_names": {"A Very Long Product Title From The Shop": "Short name"},
+  "colours": {
+    "black": [1, "#000000"],
+    "white": [2, "#FFFFFF"],
+    "grey": [3, "#9B9EA0"],
+    "green": [4, "#00AE42"],
+    "orange": [5, "#FF6A13"],
+    "red": [6, "#DE4343"],
+    "purple": [7, "#482960"],
+    "blue": [5, "#0056B8"],
+    "sky blue": [2, "#56B7E6"]
+  }
+}

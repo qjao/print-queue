@@ -1,0 +1,65 @@
+# Print queue on a server. Copy this to compose.yaml, change the lines marked CHANGE, then run in this folder:
+#   docker compose up -d --build
+services:
+  print-queue:
+    build: ./image
+    image: print-queue
+    container_name: print-queue
+    command: python app.py
+    working_dir: /app
+    user: "1000:1000"  # CHANGE: the owner of this folder and the models folder (99:100 on Unraid)
+    init: true
+    restart: unless-stopped
+    environment:
+      LISTEN: 0.0.0.0
+      POWER: http://print-queue-power:8771
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes:
+      - .:/app
+      - ./compose.yaml:/app/compose.yaml:ro  # the app must not be able to change what gets access to Docker
+      - ./power.py:/app/power.py:ro
+      - ./image:/app/image:ro
+      - "/path/to/your/models:/models"  # CHANGE
+    ports:
+      - "8765:8765"  # the page has no login: never forward this port to the internet
+    networks:
+      - default
+      - power
+
+  # Bambu Studio with its desktop in the browser, plus slicer.py, which slices for the print queue.
+  bambustudio:
+    image: lscr.io/linuxserver/bambustudio:latest
+    container_name: bambustudio
+    restart: unless-stopped
+    environment:
+      PUID: 1000  # CHANGE, as above
+      PGID: 1000
+      TZ: Europe/London
+    volumes:
+      - ./bambustudio:/config
+      - ./slicer:/custom-services.d:ro
+    ports:
+      - "3001:3001"  # its desktop, over HTTPS. Keep this inside your network too.
+
+  # Starts and stops the bambustudio container. Only this service can reach Docker, and only the print queue can reach it.
+  # To do without the Start and Stop buttons, remove this service and the POWER line above.
+  print-queue-power:
+    image: python:3.14-slim
+    container_name: print-queue-power
+    command: python /power.py
+    init: true
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      CONTAINER: bambustudio
+    volumes:
+      - ./power.py:/power.py:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - power
+
+networks:
+  power:
+    internal: true

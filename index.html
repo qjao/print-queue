@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, viewport-fit=cover">
+<title>Print queue</title>
+<link rel="stylesheet" href="/page.css">
+</head>
+<body>
+<nav id="nav" aria-label="Pages">
+  <strong class="brand">Print queue</strong>
+  <a href="#queue">Queue</a>
+  <a href="#printer">Printer</a>
+  <a href="#orders">Orders</a>
+  <a href="#stock">Stock</a>
+  <a href="#filament" class="extra">Filament</a>
+  <a href="#models" class="extra">Models</a>
+  <a href="#stats" class="extra">Statistics</a>
+  <button type="button" id="settings" class="extra">Settings</button>
+  <button type="button" id="more">More</button>
+</nav>
+<div id="body">
+  <header>
+    <h1 id="title">Queue</h1>
+    <span id="studio"></span>
+    <button type="button" id="refresh" class="icon" aria-label="Refresh" title="Refresh"></button>
+  </header>
+  <main id="page"></main>
+</div>
+<div id="status" role="status" popover="manual"></div>
+<div id="tip" hidden></div>
+<dialog id="dialog"></dialog>
+<script src="/page.js"></script>
+</body>
+</html>

@@ -1,0 +1,24 @@
+# Everything is private unless it is listed here: this folder also holds keys, orders, photos and models.
+*
+!.gitignore
+!.gitattributes
+!README.md
+!docs/
+!docs/*.png
+!print-queue-demo.mp4
+!*.py
+!slicer/
+!slicer/slicer.py
+!image/
+!image/Dockerfile
+!index.html
+!page.css
+!page.js
+!alerts.json
+!filaments.json
+!bambu-ca.pem
+!Print Queue.bat
+!base.example.3mf
+!compose.example.yaml
+!config.example.json
+!models.example.csv
