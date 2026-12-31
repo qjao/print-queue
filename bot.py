@@ -605,12 +605,12 @@ class Bot(discord.Client):
                 pick['colour'] = ''
         more = 'sku' in entry and sum(len(plate['objects']) for plate in found['plates']) > 1
         number = self.note(entry['heading'], {key: entry[key] for key in ('item', 'sku', 'copies') if key in entry} | {
-            'picks': picks, 'free': free, 'warning': warning, 'more': more})
+            'picks': picks, 'free': free, 'warning': warning, 'more': more, 'profiles': [found['own_profile'], found['profile']]})
         if 'item' in entry or not free:
             return await self.add_parts(message, number)
         loaded = {slot['colour'] for slot in self.machine.slots() if slot['ready']} if self.machine else set()
         names = ', '.join(one['name'] for plate in free for one in chosen[plate])
-        await self.send(f"**{entry['heading']}**\nIn which colour? Green ones are loaded in the printer.\n{names[:1000]}{warning}", [
+        await self.send(f"**{entry['heading']}**\nIn which colour? Green ones are loaded in the printer.\n{names[:1000]}\n⚙️ {found['profile']}{warning}", [
             *((colour.capitalize(), f'colour:{number}:{colour}', 'green' if colour in loaded else 'grey') for colour in list(COLOURS)[:22]),
             *[('As saved in the file', f'colour:{number}:', 'grey')] * (not found['printer']), ('Never mind', 'nothing', 'grey')], message=message)
 
@@ -619,8 +619,10 @@ class Bot(discord.Client):
         picks = [pick | ({'colour': colour} if pick['plate'] in entry['free'] and 'sku' in entry else {}) for pick in entry['picks']]
         added = (await to_thread(app.add_item, {'picks': picks, 'copies': entry['copies'], 'replace': 'item' in entry} | (
             {'from': entry['item']} if 'item' in entry else {'sku': entry['sku']})))['ids']
-        lines = [f"{item['left']} × {item['label'] or item['title']}, {item['colour'] or 'fixed colours'}" for item in await to_thread(app.load_items) if item['id'] in added]
-        await self.send('\n'.join([f"**{entry['heading']}**", '➕ Added to the queue:', *lines[:30]]) + entry['warning'],
+        items = [item for item in await to_thread(app.load_items) if item['id'] in added]
+        lines = [f"{item['left']} × {item['label'] or item['title']}, {item['colour'] or 'fixed colours'}" for item in items]
+        profiles = dict.fromkeys(f"\n⚙️ {entry['profiles'][bool(item['colour'])]}" for item in items)
+        await self.send('\n'.join([f"**{entry['heading']}**", '➕ Added to the queue:', *lines[:30]]) + ''.join(profiles) + entry['warning'],
                         [('Choose more parts', f'more:{number}', 'grey')] * entry['more'], message=message)
 
     async def more_parts(self, message, number):
@@ -730,7 +732,7 @@ class Bot(discord.Client):
                 name = plain(plate['name'])
                 later = f"\n⚠️ Did not fit on this plate, so it stays in the queue: {', '.join(plate['later'])}" if plate['later'] else ''
                 self.cover = plate['picture'] and (own.id, plate['picture'])
-                own = await self.send(f"**🔪 Sliced: {name}**\nAbout {length(plate['minutes'])}, {round(plate['grams'])} g"
+                own = await self.send(f"**🔪 Sliced: {name}**\nAbout {length(plate['minutes'])}, {round(plate['grams'])} g\n⚙️ {plate['profile']}"
                                       f'{later}\n📤 Sending to the printer…', photo=self.plate(own), message=own)
                 self.picture = None
                 job = await to_thread(self.machine.start, plate['name'], plate['project'], plate['needs'])
@@ -744,7 +746,7 @@ class Bot(discord.Client):
             self.remember(job, own)
             heading = f'🖨️ Printing: {name}'
             number = self.note(heading, {'all': list(plate['copies'])}, message=own)
-            await self.send(f"**{heading}**\n{round(plate['grams'])} g, done <t:{int(time.time()) + plate['minutes'] * 60}:R>{later}",
+            await self.send(f"**{heading}**\n{round(plate['grams'])} g, done <t:{int(time.time()) + plate['minutes'] * 60}:R>\n⚙️ {plate['profile']}{later}",
                             [('Photo', f'photo:{number}', 'grey'), *self.print_buttons(app.find_job(job))], self.plate(own), own)
         finally:
             app.preparing.release()

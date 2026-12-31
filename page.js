@@ -368,21 +368,30 @@ function printDialog(item, body, el) {
   const copies = h('input', { type: 'number', min: 1, max: 50, value: 1 })
   const colour = body.sku && !item.fixed && h('select', {}, colourOptions('As saved in the file'))
   if (colour && item.colour) colour.value = item.colour
+  const profile = h('p', { className: 'soft', role: 'status' })
+  if (item.found) {
+    call('/api/parts', body.from ? { item: body.from } : { sku: body.sku }).then(found => {
+      const draw = () => { profile.textContent = `Profile: ${(colour ? colour.value : item.colour) ? found.profile : found.own_profile}` }
+      if (colour) colour.onchange = draw
+      draw()
+    }).catch(() => {})  // it can be added without this
+  }
   const add = async () => (await call('/api/add', { ...body, copies: Number(copies.value), colour: colour ? colour.value : '' })).id
   const later = button('Add to queue', () => run(later, async () => { await add(); dialog.close(); say(`Added to the queue.${body.sku ? ' Once you mark it Printed, it counts as stock.' : ''}`) }), 'main')
   const now = button('Open now', async () => { const id = await run(now, add); if (id) { dialog.close(); open([id]) } })
-  show(`Print ${item.label || item.title}`, [colour && h('label', {}, 'Colour', colour), h('label', {}, 'Copies', copies)].filter(Boolean), [later, now])
+  show(`Print ${item.label || item.title}`, [colour && h('label', {}, 'Colour', colour), h('label', {}, 'Copies', copies), profile].filter(Boolean), [later, now])
 }
 
 /** Choose which plates and parts of a file to print. Each plate becomes a line in the queue, with its own colour. */
 async function partsDialog(item, body) {
-  const { plates, printer } = await call('/api/parts', body.from ? { item: body.from } : { sku: body.sku }), names = Object.keys(colours)
+  const { plates, printer, profile, own_profile } = await call('/api/parts', body.from ? { item: body.from } : { sku: body.sku }), names = Object.keys(colours)
   const copies = h('input', { type: 'number', min: 1, max: body.replace ? item.left : 50, value: body.replace ? item.left : 1 }), hint = h('p', { className: 'soft', role: 'status' })
   const groups = plates.map(plate => {
     const on = new Set(plates.length > 1 && !body.replace ? [] : plate.objects.map(one => one.id)), box = h('section', { className: 'card' })
     const chosen = () => plate.objects.filter(one => on.has(one.id)), fixed = () => new Set(chosen().flatMap(one => one.slots)).size > 1 || chosen().some(one => one.painted)
     const colour = h('select', { 'aria-label': `Colour of ${plate.name}` }, names.map(name => h('option', { value: name }, capital(name))), !printer && h('option', { value: '' }, 'As saved in the file'))
     colour.value = item.colour || plate.objects[0].colour || names[0]
+    colour.onchange = () => update()
     const note = h('p', { className: 'soft', style: 'margin:0' })
     const all = h('input', { type: 'checkbox', onchange: () => { plate.objects.forEach(one => on[all.checked ? 'add' : 'delete'](one.id)); update() } })
     const parts = plate.objects.map(one => ({ one, tick: h('input', { type: 'checkbox', onchange: () => { on[on.has(one.id) ? 'delete' : 'add'](one.id); update() } }) }))
@@ -392,7 +401,9 @@ async function partsDialog(item, body) {
       parts.forEach(({ one, tick }) => { tick.checked = on.has(one.id) })
       box.classList.toggle('on', on.size > 0)
       colour.hidden = !on.size || fixed()
-      note.textContent = on.size && fixed() ? `More than one colour, so it prints as saved.${printer ? ` It is set up for ${printer}: open it in Bambu Studio and change the printer first.` : ''}` : ''
+      const own = fixed() || !colour.value
+      note.textContent = !on.size ? '' : own && printer ? `More than one colour, so it prints as saved. It is set up for ${printer}: open it in Bambu Studio and change the printer first.`
+        : `${fixed() ? 'More than one colour, so it prints in its own colours. ' : ''}Profile: ${own ? own_profile : profile}`
     }
     box.append(picture({ ...item, hex: '', pick: null, plate: plate.number }, 320), h('label', { className: 'tickline title' }, all, plate.name),
       ...(parts.length > 1 ? parts.map(({ one, tick }) => h('label', { className: 'tickline part' }, tick, h('span', { className: 'wrap' }, one.hexes.map(hex => [dot(hex.slice(0, 7)), ' ']).flat(), one.name))) : [h('p', { className: 'soft wrap' }, plate.objects[0].name)]), colour, note)

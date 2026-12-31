@@ -201,7 +201,7 @@ class Printer:
                 chosen.append(None)
                 continue
             kind, name = need[0], shade(need[1])
-            fitting = [slot for slot in slots if name and slot['colour'] == name and slot['type'].split()[0] == kind.split()[0]]
+            fitting = [slot for slot in slots if (name and slot['colour'] == name or slot['hex'].upper() == need[1][:7].upper()) and slot['type'].split()[0] == kind.split()[0]]
             if not fitting:
                 raise ValueError(f'There is no {name or need[1]} {kind} in the printer.')
             if not any(slot['ready'] for slot in fitting):

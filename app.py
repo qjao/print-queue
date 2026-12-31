@@ -488,9 +488,12 @@ def get_parts(body):
     if pick:
         plates = [plate | {'objects': [one for one in plate['objects'] if one['id'] in pick['objects']]} for plate in plates if plate['number'] == pick['plate']]
     with ZipFile(path) as z:
-        printer, wanted = printers({PROJECT: z.read(PROJECT)})
-    # Prints with fixed colours keep the settings of their file, so those have to be for the shop's printer
-    return {'plates': [plate | {'objects': [one | {'colour': bambu.shade(one['hexes'][0]) if one['hexes'] else ''} for one in plate['objects']]} for plate in plates], 'printer': '' if printer == wanted else printer}
+        saved = json.loads(z.read(PROJECT))
+    printer, wanted = saved['printer_settings_id'], bambu.base_settings()['printer_settings_id']
+    one, own = bambu.profiles(saved)
+    return {'plates': [plate | {'objects': [one | {'colour': bambu.shade(one['hexes'][0]) if one['hexes'] else ''} for one in plate['objects']]} for plate in plates],
+            # A printer is only named if its settings cannot be changed to those of the shop's printer
+            'printer': '' if printer == wanted or bambu.converts(saved) else printer, 'profile': one, 'own_profile': own}
 
 
 def fixed(objects):
@@ -1016,7 +1019,7 @@ def open_items(body):
     elif colour:
         files = bambu.name_objects(bambu.recolour(find(first), colour, first['pick']), title(first))
     else:
-        files = bambu.name_objects(bambu.read(find(first), first['pick']), title(first))
+        files = bambu.name_objects(bambu.as_saved(find(first), first['pick']), title(first))
         printer, wanted = printers(files)
         if total > 1:
             note = f'Print it {total} times. '
@@ -1067,7 +1070,7 @@ def one_plate(ids):
                 n = (fitting + most + 1) // 2
             parts = [number for number, _ in parts[:fitting]]
         else:
-            files, parts = bambu.name_objects(bambu.read(find(chosen[0]), chosen[0]['pick']), title(chosen[0])), [chosen[0]['id']]
+            files, parts = bambu.name_objects(bambu.as_saved(find(chosen[0]), chosen[0]['pick']), title(chosen[0])), [chosen[0]['id']]
             printer, wanted = printers(files)
             if printer != wanted:
                 raise ValueError(f'{title(chosen[0])} is set up for {printer}. Open it in Bambu Studio and change the printer to {wanted}.')
@@ -1090,7 +1093,7 @@ def one_plate(ids):
     orders = dict.fromkeys(item['order_name'] if len(copies) > 1 else title(item) for item in chosen if item['id'] in copies)
     name = re.sub(r'[^\w#-]+', '_', f"{len(parts)} {colour} {' '.join(orders)}")[:80].strip('_')
     return {'name': f'{name}.gcode.3mf', 'project': sliced, 'picture': picture, 'needs': needs, 'copies': copies, 'minutes': minutes,
-            'grams': grams, 'later': later, 'parts': pieces}
+            'grams': grams, 'later': later, 'parts': pieces, 'profile': bambu.profile(json.loads(files[PROJECT]))}
 
 
 def check_plates(items):
@@ -1291,7 +1294,7 @@ def print_now(body):
 def print_plate(ids):
     try:
         plate = one_plate(ids)
-        progress.update(text=f"Sending {plain(plate['name'])} to the printer…", later=plate['later'])
+        progress.update(text=f"Sending {plain(plate['name'])} to the printer… Profile: {plate['profile']}", later=plate['later'])
         job_started(machine.start(plate['name'], plate['project'], plate['needs']), plate)
     except Exception as e:
         progress['problem'] = str(e) if isinstance(e, ValueError) else f'{type(e).__name__}: {e}'
@@ -1519,6 +1522,8 @@ def main():
     if ADDRESS == '127.0.0.1':
         webbrowser.open(f'http://{ADDRESS}:{PORT}/')
     if server:
+        with db() as d:  # what could not be sliced before gets a new chance
+            d.execute('delete from estimates where minutes is null')
         start_estimates()
         if CONFIG.get('printer', {}).get('access_code'):
             import printer

@@ -331,7 +331,7 @@ async def scenario(folder):
     await click(robot, news, 'Print 2 black')
     first = chat.messages[-1]
     assert chat.messages == [news, first] and news.text == shown and news.photo == 'bed.jpg' and not news.buttons, 'the queue stays, without buttons'
-    assert 'Did not fit' not in first.text
+    assert 'Did not fit' not in first.text and '⚙️ 0.20mm Standard, Bambu Lab P3C 0.4 nozzle' in first.text
     assert 'Printing: 2 black' in first.text and '#2' in first.text and list(first.buttons) == ['Photo', 'Pause', 'Skip a part', 'Stop print'], first.text
     assert first.photo == 'plate.png' and [text for text in chat.edits if 'Slicing' in text] and 'About 1 h' in next(text for text in chat.edits if 'Sending' in text)
     (name, project), = fake.files.items()
@@ -647,8 +647,8 @@ async def scenario(folder):
     await click(robot, asked, 'Plates and parts', pick=['3', options[4].value])
     assert 'which colour' in asked.text and 'Sky blue' in asked.buttons
     await click(robot, asked, 'Black')
-    added = [item for item in app.load_items() if item['channel'] == 'oneoff']
-    assert [(item['left'], item['colour'], item['pick']['plate'], item['pieces']) for item in added] == [(2, 'black', 1, 1), (2, 'black', 3, 1)] and 'Added to the queue' in asked.text
+    added = sorted((item for item in app.load_items() if item['channel'] == 'oneoff'), key=lambda item: item['pick']['plate'])
+    assert '⚙️ 0.20mm Standard' in asked.text and [(item['left'], item['colour'], item['pick']['plate'], item['pieces']) for item in added] == [(2, 'black', 1, 1), (2, 'black', 3, 1)] and 'Added to the queue' in asked.text
     await click(robot, asked, 'Choose more parts')
     asked = chat.messages[-1]
     await click(robot, asked, 'Plates and parts', pick=['4'])  # two colours, so there is nothing to ask

@@ -89,13 +89,31 @@ def sizes(source, stamp):
 def outline(source, stamp):
     """Return the plates of a file. Each object also has the filaments it uses, and whether it is painted in several."""
     files = read(source)
-    root, own, hexes = files[ROOT].decode(), {}, json.loads(files[PROJECT])['filament_colour']
+    hexes = json.loads(files[PROJECT])['filament_colour']
+    own = {number: {'slots': slots, 'hexes': [hexes[slot - 1] for slot in slots or [1] if slot <= len(hexes)], 'painted': painted}
+           for number, (slots, painted) in filaments(files).items()}
+    return [plate | {'objects': [one | own[one['id'].split(':')[0]] for one in plate['objects']]} for plate in plates(files[MODEL])]
+
+
+def filaments(files):
+    """Return for each object the filaments it uses, and whether it is painted finer than whole triangles."""
+    root, found = files[ROOT].decode(), {}
+    bodies = {picture.attribute(tag, 'id'): body for tag, body in re.findall(r'<object ([^>]*)>(.*?)</object>', root, re.S)}
     for text in re.findall(OBJECT, files[MODEL], re.S):
         number = re.search(r'id="(\d+)"', text)[1]
-        slots = sorted({int(slot) for slot in re.findall(r'key="extruder" value="([1-9]\d*)"', text)})
-        own[number] = {'slots': slots, 'hexes': [hexes[slot - 1] for slot in slots or [1] if slot <= len(hexes)],
-                       'painted': any(b'paint_color="' in files.get(path, b'') for path in used(root, {number})[1] | {ROOT})}
-    return [plate | {'objects': [one | own[one['id'].split(':')[0]] for one in plate['objects']]} for plate in plates(files[MODEL])]
+        own = {int(slot) for slot in re.findall(r'key="extruder" value="([1-9]\d*)"', text)}
+        inside, paths = used(root, {number})
+        slots, painted = set(), False
+        for mesh in [bodies.get(one, '').encode() for one in inside] + [files.get(path, b'') for path in paths]:
+            codes = re.findall(rb'paint_color="([^"]*)"', mesh)
+            # A triangle in one filament has the code 4, 8, 0C, 1C, 2C and so on. Longer codes divide it
+            whole = {code: 1 if code == b'4' else 2 if code == b'8' else int(code[:1], 16) + 3 if re.fullmatch(rb'[0-9A-D]C', code) else 0 for code in set(codes)}
+            painted |= 0 in whole.values()
+            slots |= set(whole.values()) - {0}
+            if len(codes) < mesh.count(b'<triangle '):  # the rest has the filament of its object
+                slots |= own
+        found[number] = sorted(slots or own), painted
+    return found
 
 
 def used(root, numbers):
@@ -184,20 +202,14 @@ def name_objects(files, title):
     return files | {MODEL: re.sub(OBJECT, rename, files[MODEL], flags=re.S)}
 
 
-def recolour(source, colour, pick=None):
-    """Return the files of a single-colour project with base.3mf's printer, preset and filaments, in the given colour."""
-    slot, hex_colour = COLOURS[colour]
+def shop(files, colours):
+    """Return a project with base.3mf's printer, preset and filaments, and these colours in their slots. It keeps its supports and brim ears."""
     with ZipFile(HERE / 'base.3mf') as base:
         settings = json.loads(base.read(PROJECT))
         plate = dict(re.findall(r'key="(filament_\w*map\w*)" value="([^"]*)"', base.read(MODEL).decode()))
-    settings['filament_colour'][slot - 1] = settings['filament_multi_colour'][slot - 1] = hex_colour
-    files = read(source, pick)
-    files.pop('Metadata/slice_info.config', None)
-    objects = files[MODEL]
-    if (len(set(re.findall(r'key="extruder" value="([1-9]\d*)"', objects))) > 1
-            or any(b'paint_color="' in data for name, data in files.items() if name.endswith('.model'))):
-        raise ValueError(f'{source.name} has more than one colour, so it cannot be recoloured.')
-    saved, kept = json.loads(files[PROJECT]), {}
+    for slot, colour in colours.items():
+        settings['filament_colour'][slot - 1] = settings['filament_multi_colour'][slot - 1] = colour
+    saved, kept, objects = json.loads(files[PROJECT]), {}, files[MODEL]
     if saved.get('enable_support') == '1':  # the model needs supports, whatever the preset says
         kept |= {'enable_support': '1', 'support_type': saved['support_type']}
     if BRIM_EARS in files and saved.get('brim_type') in ('brim_ears', 'painted'):  # ears were placed by hand
@@ -205,12 +217,77 @@ def recolour(source, colour, pick=None):
     settings |= kept
     changed = settings['different_settings_to_system']
     changed[0] = ';'.join(sorted({*changed[0].split(';'), *kept} - {''}))
-    objects = re.sub(r'(key="extruder" value=")\d+', rf'\g<1>{slot}', objects)
     # OrcaSlicer calls hand-placed ears "painted". Bambu Studio does not know that word and would ignore the ears.
     objects = objects.replace('key="brim_type" value="painted"', 'key="brim_type" value="brim_ears"')
     for key, value in plate.items():
         objects = re.sub(rf'(key="{key}" value=")[^"]*', rf'\g<1>{value}', objects)
-    return files | {PROJECT: json.dumps(settings, indent=4), MODEL: objects}
+    return {name: data for name, data in files.items() if name != 'Metadata/slice_info.config'} | {PROJECT: json.dumps(settings, indent=4), MODEL: objects}
+
+
+def recolour(source, colour, pick=None):
+    """Return the files of a single-colour project with base.3mf's printer, preset and filaments, in the given colour."""
+    slot, hex_colour = COLOURS[colour]
+    files = read(source, pick)
+    found = filaments(files).values()
+    if len({one for slots, _ in found for one in slots}) > 1 or any(painted for _, painted in found):
+        raise ValueError(f'{source.name} has more than one colour, so it cannot be recoloured.')
+    files = shop(files, {slot: hex_colour})
+    # What is left of paint is all in one filament, and would win over the chosen one
+    files |= {name: re.sub(rb' paint_color="[^"]*"', b'', data) for name, data in files.items() if name.endswith('.model') and b'paint_color="' in data}
+    return files | {MODEL: re.sub(r'(key="extruder" value=")\d+', rf'\g<1>{slot}', files[MODEL])}
+
+
+def base_settings():
+    with ZipFile(HERE / 'base.3mf') as base:
+        return json.loads(base.read(PROJECT))
+
+
+def converts(saved):
+    """Whether a project with these settings can get the shop's printer and preset and still keep its own colours."""
+    kinds, ours = saved.get('filament_type', []), base_settings()['filament_type']
+    return 0 < len(kinds) <= len(ours) and kinds == ours[:len(kinds)]
+
+
+def as_saved(source, pick=None):
+    """Return a project in its own colours. If it was saved for another printer, it gets the shop's printer and preset where that is possible."""
+    files = read(source, pick)
+    saved, base = json.loads(files[PROJECT]), base_settings()
+    if saved['printer_settings_id'] == base['printer_settings_id'] or not converts(saved) or files[MODEL].count('<plate>') != 1:
+        return files
+    files, colours = shop(files, dict(enumerate(saved['filament_colour'], 1))), saved['filament_colour']
+    settings, own, all_slots = json.loads(files[PROJECT]), saved.get('flush_volumes_matrix', []), len(base['filament_type'])
+    if len(own) >= len(colours) ** 2:  # how much to flush between two colours depends on the colours. A second nozzle comes after the first
+        for old, new in itertools.product(range(len(colours)), repeat=2):
+            settings['flush_volumes_matrix'][old * all_slots + new] = own[old * len(colours) + new]
+    # Keep everything as far from the middle of the bed as it was
+    x, y = (max(float(corner.split('x')[axis]) for corner in base['printable_area']) / 2
+            - max(float(corner.split('x')[axis]) for corner in saved['printable_area']) / 2 for axis in (0, 1))
+    settings |= {key: [f'{float(saved[key][0]) + move:g}'] for key, move in (('wipe_tower_x', x), ('wipe_tower_y', y)) if saved.get(key)}
+
+    def shift(m):
+        where = picture.matrix(picture.attribute(m[0], 'transform'))
+        where[9], where[10] = where[9] + x, where[10] + y
+        return re.sub(r' transform="[^"]*"', '', m[0]).replace('<item ', f'<item transform="{" ".join(f"{n:.9g}" for n in where)}" ', 1)
+
+    # Printing one object after the other needs space around each, and how much depends on the printer
+    model = re.sub(r'\s*<metadata key="print_sequence" [^>]*/>', '', files[MODEL])
+    return files | {MODEL: model, PROJECT: json.dumps(settings, indent=4), ROOT: re.sub(r'<item [^>]*/>', shift, files[ROOT].decode()).encode()}
+
+
+def profile(settings):
+    """Describe the settings that a project is sliced with."""
+    first = lambda key: str(settings[key][0] if isinstance(settings.get(key), list) else settings.get(key, '?'))
+    supports = f"supports: {first('support_type')}" if first('enable_support') == '1' else 'no supports'
+    return (f"{first('print_settings_id')}, {first('printer_settings_id')}, {first('layer_height')} mm layers, "
+            f"{first('wall_loops')} walls, {first('sparse_infill_density')} {first('sparse_infill_pattern')} infill, {supports}")
+
+
+def profiles(saved):
+    """Return the profile for one colour, and for a file that prints in its own colours."""
+    base = base_settings()
+    kept = {key: saved[key] for key in ('enable_support', 'support_type') if saved.get('enable_support') == '1'}
+    ours = profile(base | kept)
+    return ours, ours if saved['printer_settings_id'] != base['printer_settings_id'] and converts(saved) else profile(saved)
 
 
 def combine(parts):
@@ -333,14 +410,14 @@ def estimate(source, pick=None):
     """Slice one copy in the background and return (minutes, grams, whether its colours are fixed)."""
     try:
         files, fixed = recolour(source, 'black', pick), False
-    except ValueError:  # a fixed-colour model is sliced as it was saved
-        files, fixed = read(source, pick), True
+    except ValueError:  # a fixed-colour model keeps its colours
+        files, fixed = as_saved(source, pick), True
     try:
         sliced = studio('/slice', files)
     except Offline:
         raise
     except ValueError:
-        return None, None, fixed  # for example a project that was saved for another printer
+        return None, None, fixed  # for example a project that does not fit on the bed
     return *details(sliced)[:2], fixed
 
 

@@ -97,6 +97,40 @@ with tempfile.TemporaryDirectory() as folder:
     made = bambu.objects(bambu.studio('/slice', some))
     assert [name for name, _, _ in made] == [full[3]['objects'][1]['name']], made
 
+    # a file for another printer gets the shop's printer and preset, and keeps its own colours and how much to flush between them
+    foreign, other_bed = Path(folder) / 'foreign.3mf', bambu.read(kit, whole)
+    ours = bambu.base_settings()
+    moved = json.loads(other_bed[bambu.PROJECT]) | {'printer_settings_id': 'Bambu Lab H2D 0.4 nozzle', 'print_settings_id': 'Theirs', 'printable_area': ['0x0', '350x0', '350x320', '0x320'],
+        'filament_colour': ['#F5547C', '#FFFFFF'], 'filament_type': ['PLA', 'PLA'], 'flush_volumes_matrix': ['0', '11', '22', '0'], 'enable_support': '1', 'support_type': 'tree(auto)'}
+    bambu.save(other_bed | {bambu.PROJECT: json.dumps(moved)}, foreign)
+    changed = bambu.as_saved(foreign)
+    settings = json.loads(changed[bambu.PROJECT])
+    assert [settings[key] for key in ('printer_settings_id', 'enable_support')] == ['Bambu Lab P3C 0.4 nozzle', '1'] and settings['filament_colour'][:3] == ['#F5547C', '#FFFFFF', ours['filament_colour'][2]]
+    assert (settings['flush_volumes_matrix'][1], settings['flush_volumes_matrix'][7]) == ('11', '22')
+    before, after = ([[float(x) for x in bambu.picture.attribute(tag, 'transform').split()[9:11]] for tag in re.findall('<item [^>]*>', files[bambu.ROOT].decode())] for files in (other_bed, changed))
+    assert all(abs(a[0] - b[0] + 47) < .01 and abs(a[1] - b[1] + 32) < .01 for a, b in zip(after, before)), (before, after)
+    assert bambu.profile(settings).startswith('0.20mm Standard, Bambu Lab P3C 0.4 nozzle, 0.2 mm layers') and 'supports: tree(auto)' in bambu.profile(settings)
+    assert bambu.profiles(moved) == (bambu.profile(settings),) * 2
+    assert not bambu.converts(moved | {'filament_type': ['PLA', 'PETG']}) and not bambu.converts(moved | {'filament_type': ['PLA'] * 8})
+    bambu.save(other_bed | {bambu.PROJECT: json.dumps(moved | {'printer_settings_id': ours['printer_settings_id']})}, foreign)
+    assert json.loads(bambu.as_saved(foreign)[bambu.PROJECT])['print_settings_id'] == 'Theirs'  # already for the shop's printer, so it stays as it is
+    used = bambu.details(bambu.studio('/slice', bambu.as_saved(kit, whole)))[2]
+    assert len(list(filter(None, used))) == 2, used
+
+    # painted all over in one filament is one colour, and can be recoloured. Painted in part is not
+    def paint(code, every=1):
+        files, count = dict(some), iter(range(10 ** 9))
+        files |= {name: re.sub(rb'<triangle ', lambda m: b'<triangle ' + (b'paint_color="%s" ' % code) * (next(count) % every == 0), data) for name, data in files.items() if name.endswith('.model')}
+        return files
+    assert [list(bambu.filaments(paint(*about)).values()) for about in ((b'4',), (b'8',), (b'0C',), (b'1C',), (b'8', 2), (b'841',))] == [
+        [([1], False)], [([2], False)], [([3], False)], [([4], False)], [(sorted({2, slot}), False)], [([slot], True)]]
+    target = Path(folder) / 'painted.3mf'
+    bambu.save(paint(b'8'), target)
+    plain_again = bambu.recolour(target, 'blue')
+    assert not any(b'paint_color' in data for name, data in plain_again.items() if name.endswith('.model'))
+    bambu.save(paint(b'8', 2), target)
+    must_fail(lambda: bambu.recolour(target, 'blue'), 'more than one colour')
+
     # the picture of the plate: Bambu Studio's own if there is one, else ours, which shows the same places as filled
     sliced = bambu.studio('/slice', bambu.arrange(bambu.combine(parts[2:]))[0])
     assert bambu.with_picture(sliced)[0] is sliced

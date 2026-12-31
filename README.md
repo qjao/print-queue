@@ -87,11 +87,11 @@ The camera also needs `ffmpeg` on the PATH.
 
 **Discord permissions in the channel:** View Channel, Send Messages, Embed Links and Attach Files. Only the owner of the Discord application can use the bot's buttons and commands.
 
-**One-off files** are saved in the folder `One-offs` in the models folder, so the app needs to be able to write there. Discord sets the size limit of a file: 20 MB without Nitro. Put a bigger file in that folder yourself and add it on the Models page. Parts with more than one colour print with the settings of their file, so those have to be for your printer.
+**One-off files** are saved in the folder `One-offs` in the models folder, so the app needs to be able to write there. Discord sets the size limit of a file: 20 MB without Nitro. Put a bigger file in that folder yourself and add it on the Models page. Before you add a print, the app shows the profile that it will be sliced with.
 
 **SKUs:** end a SKU with its colour, such as `CONTROLLER_STAND_black`. `models.csv` lists it once, without the colour. A colour in the variant title wins over the one in the SKU.
 
-**base.3mf** holds the printer, print preset and filaments for single-colour prints. To use your own, save any project with the filaments you want from Bambu Studio under that name. Models with more than one colour keep the settings of their own file.
+**base.3mf** holds the printer, print preset and filaments for single-colour prints. To use your own, save any project with the filaments you want from Bambu Studio under that name. Models with more than one colour keep the settings of their own file if that is for the same printer. If not, they get the printer and preset of `base.3mf` and keep their own colours. That needs a file with the same types of filament as `base.3mf`, in the same order, and no more of them.
 
 ## Security
 
