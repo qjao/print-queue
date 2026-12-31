@@ -155,6 +155,9 @@ with tempfile.TemporaryDirectory() as folder:
     slicer.STUDIO, slicer.Handler.log_message = bambu.CONFIG['bambu_studio'], lambda *args: None
     helper = ThreadingHTTPServer(('127.0.0.1', 0), slicer.Handler)
     threading.Thread(target=helper.serve_forever, daemon=True).start()
+    both = bambu.estimate(two)  # several plates are added up
+    each = [bambu.estimate(two, {'plate': plate['number'], 'objects': [one['id'] for one in plate['objects']]}) for plate in bambu.outline(two, '')]
+    assert len(each) == 2 and both[0] == sum(one[0] for one in each) > 0, (both, each)
     here = bambu.estimate(plain)
     bambu.CONFIG['slicer'] = f'http://127.0.0.1:{helper.server_port}'
     assert bambu.estimate(plain) == here and here[0] > 20, here
@@ -479,4 +482,27 @@ with tempfile.TemporaryDirectory() as folder:
     app.wake()
     app.wake()
     assert asked == ['start']
+
+    # while a print is sliced and models are estimated, it stays on until both are done. An opened window keeps it on
+    asked.clear()
+    state.update(on=False, tries=0)
+    app.power = lambda action='': asked.append(action) or state.update(on=action == 'start', tries=0)
+    with app.studio():
+        with app.studio():
+            pass
+        assert asked == ['start']
+    assert asked == ['start', 'stop']
+    with app.studio():
+        app.windows['opened'] += 1
+    assert asked == ['start', 'stop', 'start']
+
+    # new models are estimated although it is off. Without anything to do, it stays off
+    asked.clear()
+    state.update(on=False, tries=0)
+    model, app.to_estimate = {'file': 'x.3mf', 'found': True, 'stamp': 'new', 'estimated': False}, lambda: [('x.3mf', model, None)]
+    bambu.estimate = lambda path, pick: model.update(estimated=True) or (90, 40.5, False)
+    app.estimate_models()
+    app.estimate_models()
+    with app.db() as d:
+        assert tuple(d.execute("select minutes, grams from estimates where file = 'x.3mf'").fetchone()) == (90, 40.5) and asked == ['start', 'stop']
 print('ok')

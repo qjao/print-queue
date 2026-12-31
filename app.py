@@ -96,6 +96,7 @@ machine = None  # the printer, if it is set up
 progress = {'text': '', 'problem': ''}  # of a print that was started on the page
 bed = {'photo': None, 'taken': 0}  # the last photo for the page
 shipping = {'asked': 0, 'allowed': False}
+using, users = threading.Lock(), {'count': 0, 'stop': False}  # work that needs Bambu Studio, and whether to turn it off after that
 windows = {'opened': 0}  # so that a print from Discord does not stop Bambu Studio while someone is using it
 
 
@@ -1035,14 +1036,19 @@ def open_items(body):
 
 @contextmanager
 def studio():
-    """Bambu Studio for work without a window. If it was off, turn it off again, unless a window was opened meanwhile."""
-    was_off, opened = POWER and not bambu.online(), windows['opened']
-    wake()
+    """Bambu Studio for work without a window. If it was off, turn it off after the last work, unless a window was opened meanwhile."""
+    with using:
+        if not users['count']:
+            users.update(stop=POWER and not bambu.online(), opened=windows['opened'])
+        users['count'] += 1
     try:
+        wake()
         yield
     finally:
-        if was_off and windows['opened'] == opened:
-            power('stop')
+        with using:
+            users['count'] -= 1
+            if not users['count'] and users['stop'] and windows['opened'] == users['opened']:
+                power('stop')
 
 
 def one_plate(ids):
@@ -1383,23 +1389,31 @@ def to_estimate():
 
 
 def estimate_models():
-    """Slice each new or changed file once, one at a time, to learn its print time and weight."""
+    """Slice each new or changed file once, one at a time, to learn its print time and weight. Bambu Studio is only on for as long as that takes."""
     if not estimating.acquire(blocking=False):
         return
     try:
         tried = set()
-        while todo := [(name, m, pick) for name, m, pick in to_estimate() if m['found'] and not m['estimated'] and (name, m['stamp']) not in tried]:
-            name, model, pick = todo[0]
-            try:
-                result = bambu.estimate(locate(model['file']), pick)
-            except bambu.Offline:
-                time.sleep(60)
-                continue
-            except Exception:
-                result = None, None, None
-            tried.add((name, model['stamp']))
-            with db() as d:
-                d.execute('insert or replace into estimates values (?, ?, ?, ?, ?)', [name, model['stamp'], *result])
+        waiting = lambda: [(name, m, pick) for name, m, pick in to_estimate() if m['found'] and not m['estimated'] and (name, m['stamp']) not in tried]
+        if not waiting():
+            return
+        with studio():
+            while todo := waiting():
+                name, model, pick = todo[0]
+                try:
+                    result = bambu.estimate(locate(model['file']), pick)
+                except bambu.Offline:
+                    if POWER:  # someone turned it off, so leave the rest for the next time
+                        return
+                    time.sleep(60)
+                    continue
+                except Exception:
+                    result = None, None, None
+                tried.add((name, model['stamp']))
+                with db() as d:
+                    d.execute('insert or replace into estimates values (?, ?, ?, ?, ?)', [name, model['stamp'], *result])
+    except ValueError as e:  # Bambu Studio did not start
+        print(f'No estimates: {e}', flush=True)
     finally:
         estimating.release()
 
@@ -1522,8 +1536,6 @@ def main():
     if ADDRESS == '127.0.0.1':
         webbrowser.open(f'http://{ADDRESS}:{PORT}/')
     if server:
-        with db() as d:  # what could not be sliced before gets a new chance
-            d.execute('delete from estimates where minutes is null')
         start_estimates()
         if CONFIG.get('printer', {}).get('access_code'):
             import printer

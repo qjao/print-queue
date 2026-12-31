@@ -21,7 +21,6 @@ const ICONS = {
   undo: 'M9 14L4 9l5-5M4 9h10a6 6 0 0 1 0 12h-3',
   queue: 'M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01',
   printer: 'M4 3h16v18H4zM4 8h16M12 8v4M9.5 12h5M8 17.5h8',
-  oneoffs: 'M12 3l2.6 5.9 6.4.6-4.8 4.3 1.4 6.3L12 16.8 6.4 20.1l1.4-6.3L3 9.5l6.4-.6z',
   parts: 'M4 4h7v7H4zM13 13h7v7h-7zM16.5 4v7M13 7.5h7M4 16.5h7',
   orders: 'M6 8h12l1 13H5zM9 8V6a3 3 0 0 1 6 0v2',
   stock: 'M3 8l9-5 9 5v8l-9 5-9-5zM3 8l9 5 9-5M12 13v8',
@@ -415,7 +414,7 @@ async function partsDialog(item, body) {
     ticked.delete(body.from)
     dialog.close()
     say(`${plural(ids.length, 'print')} added to the queue.`)
-    if (currentPage() === 'queue' || currentPage() === 'oneoffs') await pages[currentPage()]()
+    if (currentPage() === 'queue' || currentPage() === 'models') await pages[currentPage()]()
   }), 'main')
   const update = () => {
     groups.forEach(group => group.draw())
@@ -425,24 +424,6 @@ async function partsDialog(item, body) {
   }
   update()
   show(`Print ${item.label || item.title}`, [h('div', { className: 'plates' }, groups.map(group => group.box)), h('label', {}, 'Copies', copies), hint], [later], plates.length > 1)
-}
-
-// One-offs: files that were sent through Discord
-async function showOneoffs() {
-  const [{ models, files }, { items }] = await Promise.all([call('/api/models'), call('/api/orders')])
-  if (currentPage() !== 'oneoffs') return
-  const own = models.filter(m => m.one_off).reverse()
-  draw(h('p', { className: 'soft' }, 'Send a 3MF file to the bot in Discord with /print, and it appears here and on the Models page. The files are in the One-offs folder of your models.'),
-    own.length ? h('ul', {}, own.map(m => {
-      const lines = items.filter(i => i.key === m.sku), left = sum(lines, i => i.left), made = lines.flatMap(i => i.events.filter(e => e.event === 'printed'))
-      const print = button('Print', () => printDialog(m, { sku: m.sku }, print), 'main')
-      print.disabled = !m.found
-      return h('li', { className: 'card' }, h('div', { className: 'line' }, peek(m),
-        h('div', { className: 'wrap' }, h('div', { className: 'title' }, m.label || m.sku), h('div', { className: `soft ${m.found ? '' : 'bad'}` }, m.found ? [m.plates > 1 && plural(m.plates, 'plate'), plural(m.pieces, 'part'), m.minutes && `about ${duration(m.minutes)}, ${weight(m.grams)}`].filter(Boolean).join(' · ') : `Cannot find ${m.file}`),
-          h('div', { className: 'soft' }, made.length ? `Printed ${plural(sum(made, e => e.copies), 'time')}, last on ${day(made.map(e => e.date).sort().at(-1))}` : 'Not printed yet')),
-        h('div', {}, left > 0 && h('a', { className: 'pill good', href: '#queue' }, `${left} in the queue`)),
-        h('div', { className: 'bar' }, print, button('Edit', () => editModel(m, showOneoffs, files), 'quiet'))))
-    })) : h('p', { className: 'empty' }, 'No one-offs yet.'))
 }
 
 // Orders
@@ -492,24 +473,44 @@ function orderCard(lines, store, whole) {
     }))
 }
 
-// Models
+// Models, with a tab for each first folder in the models folder
+let folder = 'All'
+const ONE_OFFS = 'One-offs', folderOf = m => !m.file ? 'No file' : !m.file.includes('/') ? 'Not in a folder' : m.file.startsWith('models/') ? 'App folder' : m.file.split('/')[0]
 async function showModels() {
-  const data = await call('/api/models')
+  const [data, { items }] = await Promise.all([call('/api/models'), call('/api/orders')])
   if (currentPage() !== 'models') return
   const search = h('input', { type: 'search', className: 'grow', placeholder: 'Search by SKU, product or file', 'aria-label': 'Search models' })
   const filter = h('select', { 'aria-label': 'Filter' }, [['all', 'All models'], ['none', 'Without a file'], ['note', 'With a note'], ['time', 'Without an estimate']].map(([value, text]) => h('option', { value }, text)))
-  const list = h('ul'), count = h('p', { className: 'soft' })
+  const list = h('ul'), count = h('p', { className: 'soft' }), tabs = h('div', { className: 'bar tabs', role: 'group', 'aria-label': 'Folders' })
+  const folders = Map.groupBy(data.models, folderOf), sales = Map.groupBy(items, i => i.key), last = ['App folder', 'Not in a folder', 'No file']
+  folders.set(ONE_OFFS, (folders.get(ONE_OFFS) || []).reverse())  // the newest first
+  const names = ['All', ONE_OFFS, ...[...folders.keys()].filter(name => name !== ONE_OFFS && !last.includes(name)).sort(), ...last.filter(name => folders.has(name))]
+  if (!names.includes(folder)) folder = 'All'
+  tabs.replaceChildren(...names.map(name => h('button', { type: 'button', className: 'chip', 'aria-pressed': name === folder, onclick: e => {
+    folder = name
+    for (const tab of tabs.children) tab.setAttribute('aria-pressed', tab === e.currentTarget)
+    draw()
+  } }, `${name} ${(folders.get(name) || data.models).length}`)))
+  function card(m) {
+    const lines = sales.get(m.sku) || [], left = sum(lines, i => i.left), made = lines.flatMap(i => i.events.filter(e => e.event === 'printed'))
+    return h('li', { className: 'card' }, h('div', { className: 'line' }, peek(m),
+      h('div', { className: 'wrap' }, h('div', { className: 'title' }, m.label || m.sku), h('div', { className: 'soft' }, m.sku),
+        h('div', { className: `soft ${m.found ? '' : 'bad'}` }, m.found ? m.file : m.file ? `Cannot find ${m.file}` : 'No file'),
+        m.found && h('div', { className: 'soft' }, [m.plates > 1 && plural(m.plates, 'plate'), plural(m.pieces, 'part'), made.length ? `printed ${plural(sum(made, e => e.copies), 'time')}, last on ${day(made.map(e => e.date).sort().at(-1))}` : 'not printed yet'].filter(Boolean).join(' · ')),
+        m.shade && h('div', { className: 'soft' }, dot(colours[m.shade]), ` Sold as ${m.shade.split(' ').pop()}, printed in ${m.shade}`), m.check && h('div', { className: 'soft' }, `Note: ${m.check}`),
+        left > 0 && h('a', { className: 'pill good', href: '#queue' }, `${left} in the queue`)),
+      h('div', { className: 'soft right' }, m.minutes ? [h('div', {}, duration(m.minutes)), h('div', {}, weight(m.grams))] : m.found ? m.estimated ? 'no estimate' : 'estimate follows' : ''),
+      h('div', { className: 'bar' }, h('button', { type: 'button', disabled: !m.found, onclick: e => printDialog(m, { sku: m.sku }, e.target) }, 'Print'),
+        button('Edit', () => editModel(m, showModels, data.files), 'quiet'))))
+  }
   function draw() {
     const words = search.value.toLowerCase().split(/\s+/).filter(Boolean)
-    const found = data.models.filter(m => words.every(w => [m.sku, m.product, m.variant, m.file, m.check].join(' ').toLowerCase().includes(w)) &&
+    const found = (folders.get(folder) || data.models).filter(m => words.every(w => [m.sku, m.product, m.variant, m.file, m.check].join(' ').toLowerCase().includes(w)) &&
       { all: true, none: !m.found, note: m.check, time: m.found && !m.minutes }[filter.value])
-    count.textContent = `${plural(found.length, 'model')}. The list is saved in models.csv, which you can still edit in Excel.`
-    list.replaceChildren(...found.map(m => h('li', { className: 'card' }, h('div', { className: 'line' }, peek(m),
-      h('div', { className: 'wrap' }, h('div', { className: 'title' }, m.label || m.sku), h('div', { className: 'soft' }, m.sku),
-        h('div', { className: `soft ${m.found ? '' : 'bad'}` }, m.found ? m.file : m.file ? `Cannot find ${m.file}` : 'No file'), m.shade && h('div', { className: 'soft' }, dot(colours[m.shade]), ` Sold as ${m.shade.split(' ').pop()}, printed in ${m.shade}`), m.check && h('div', { className: 'soft' }, `Note: ${m.check}`)),
-      h('div', { className: 'soft right' }, m.minutes ? [h('div', {}, duration(m.minutes)), h('div', {}, weight(m.grams))] : m.found ? 'no estimate' : ''),
-      h('div', { className: 'bar' }, h('button', { type: 'button', disabled: !m.found, onclick: e => printDialog(m, { sku: m.sku }, e.target) }, 'Print'),
-        button('Edit', () => editModel(m, showModels, data.files), 'quiet'))))))
+    count.textContent = folder === ONE_OFFS ? 'Send a 3MF file to the bot in Discord with /print, and it appears here. The files are in the One-offs folder of your models.'
+      : `${plural(found.length, 'model')}. The list is saved in models.csv, which you can still edit in Excel.`
+    list.replaceChildren(...found.map(card))
+    if (!found.length) list.append(h('li', { className: 'empty' }, 'No models match.'))
   }
   search.oninput = filter.onchange = draw
   draw()
@@ -518,7 +519,7 @@ async function showModels() {
   const undo = button(`Undo rename (${data.undo})`, () => run(undo, async () => {
     if (confirm(`Give ${plural(data.undo, 'file')} the old name and the old object names back?`)) report('put back', await call('/api/rename-undo', {}))
   }))
-  page.replaceChildren(h('div', { className: 'bar' }, search, filter, button('Add model', () => editModel({}, showModels, data.files), 'main')), h('div', { className: 'bar' }, store, rename, data.undo > 0 && undo), count, list)
+  page.replaceChildren(h('div', { className: 'bar' }, search, filter, button('Add model', () => editModel({}, showModels, data.files), 'main')), h('div', { className: 'bar' }, store, rename, data.undo > 0 && undo), tabs, count, list)
 }
 
 async function editModel(model, done, files) {
@@ -908,7 +909,7 @@ async function showStudio() {
 }
 
 // Pages
-const pages = { queue: showQueue, printer: showPrinter, oneoffs: showOneoffs, stock: showStock, orders: showOrders, models: showModels, filament: showFilament, stats: showStats }
+const pages = { queue: showQueue, printer: showPrinter, stock: showStock, orders: showOrders, models: showModels, filament: showFilament, stats: showStats }
 const currentPage = () => pages[location.hash.slice(1)] ? location.hash.slice(1) : 'queue'
 async function load() {
   for (const link of document.querySelectorAll('nav a')) link.hash === `#${currentPage()}` ? link.setAttribute('aria-current', 'page') : link.removeAttribute('aria-current')

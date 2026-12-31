@@ -407,7 +407,11 @@ def arrange(files):
 
 
 def estimate(source, pick=None):
-    """Slice one copy in the background and return (minutes, grams, whether its colours are fixed)."""
+    """Slice one copy in the background and return (minutes, grams, whether its colours are fixed). Of a file with several plates, add them up."""
+    if not pick and len(found := plates(read(source)[MODEL])) > 1:
+        each = [estimate(source, {'plate': plate['number'], 'objects': [one['id'] for one in plate['objects']]}) for plate in found]
+        minutes, grams, fixed = zip(*each)
+        return *((sum(minutes), round(sum(grams), 1)) if None not in minutes else (None, None)), any(fixed)
     try:
         files, fixed = recolour(source, 'black', pick), False
     except ValueError:  # a fixed-colour model keeps its colours

@@ -15,10 +15,10 @@ Print queue is a small self-hosted app for a one-person 3D printing shop. It col
 - **Printer:** live camera, progress, temperatures, fans, speed, movement, loaded rolls, and skipping one part of a plate.
 - **Orders:** a photo of the finished print, printing again, and the profit after fees, shipping label, filament, power and failed prints.
 - **Sending:** "Buy label" opens the order in Shopify, and "Mark as sent" passes it on to Shopify.
-- **Stock, Filament and Models:** parts on the shelf, the grams left on each roll, and which file belongs to which SKU.
+- **Stock, Filament and Models:** parts on the shelf, the grams left on each roll, and which file belongs to which SKU, with a tab for each folder.
 - **Statistics:** best sellers, profit per product, and why prints fail.
 - **Plates and parts:** choose what to print of a file, for example one part that failed, or the plates of a 3MF one by one, each in its own colour.
-- **One-offs:** send any 3MF project to the bot with `/print`. It goes on the queue, and stays available on its own page and on the Models page.
+- **One-offs:** send any 3MF project to the bot with `/print`. It goes on the queue, and stays available on the Models page, in its own tab.
 - **Discord bot:** new orders, bed photos, a Print button, printer problems with the buttons to answer them, and finished prints.
 
 ![The printer page, with the live camera and the controls](docs/printer.png)
