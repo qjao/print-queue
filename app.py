@@ -18,7 +18,7 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import Request, urlopen
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import bambu
@@ -29,7 +29,8 @@ POWER = os.environ.get('POWER', '')  # address of power.py, which starts and sto
 LIST, DATABASE, BACKUPS, PHOTOS = HERE / 'models.csv', HERE / 'history.db', HERE / 'backup', HERE / 'photos'
 LIBRARY = Path(CONFIG['models_folder'])
 FIELDS = 'sku', 'file', 'check', 'product', 'variant', 'shade'
-MANUAL = 'reprint', 'stock'  # channels of the items that were added on the page
+MANUAL = 'reprint', 'stock', 'oneoff'  # channels of the items that were added by hand
+ONE_OFFS = 'One-offs'  # the folder in the models folder for files that were sent through Discord
 REASONS = 'Spaghetti', 'Came loose', 'Bad surface', 'Wrong colour or model', 'Other'
 SETTINGS = {'handling_days': 3, 'day_start': 8, 'day_end': 22, 'filament_kg': 0, 'power_watts': 0, 'power_kwh': 0, 'printer_hour': 0,
             'packaging': 0, 'fee_web': 0, 'fee_web_fixed': 0, 'fee_ebay': 0, 'fee_ebay_fixed': 0}
@@ -70,7 +71,8 @@ VARIANTS = '''query($after: String) {
 TABLES = '''
 create table if not exists items (
     id text primary key, order_name text, order_id text, date text, updated text, title text, variant text, sku text,
-    quantity integer, to_send integer, price real, currency text, channel text, note text, more integer);
+    quantity integer, to_send integer, price real, currency text, channel text, note text, more integer,
+    pick text, origin text);
 create table if not exists prints (
     item text, date text, event text, copies integer, reason text, job text);
 create index if not exists prints_item on prints (item);
@@ -208,7 +210,7 @@ def save_item(d, order, item):
     known = d.execute('select 1 from items where id = ?', [item['id']]).fetchone()
     d.execute(f"insert or replace into items ({', '.join(values)}) values ({', '.join(f':{name}' for name in values)})", values)
     # Whatever was sent must have been printed, even if nobody clicked Printed.
-    printed = d.execute("select total(copies) from prints where item = ? and event in ('printed', 'stock')", [item['id']]).fetchone()[0]
+    printed = d.execute("select total(copies) from prints where item = ? and event in ('printed', 'stock', 'split')", [item['id']]).fetchone()[0]
     if quantity - unsent > printed:  # an order that was already sent when first seen gets its order date
         date = order['updatedAt' if known else 'createdAt']
         d.execute("insert into prints (item, date, event, copies) values (?, ?, 'printed', ?)", [item['id'], date, quantity - unsent - printed])
@@ -245,7 +247,7 @@ def read_shipping():
 def mark_sent(body):
     """Tell Shopify that everything in an order was sent."""
     lines = [item for item in load_items() if item['order_id'] == body['order_id'] and item['to_send'] and item['channel'] not in MANUAL]
-    if not lines or any(item['left'] for item in lines):
+    if not lines or any(item['left'] for item in lines) or parts_missing().get(body['order_id']):
         raise ValueError('Not everything in this order is printed yet.')
     if lines[0]['more']:
         raise ValueError('This order has more than 30 lines, so send it in Shopify.')
@@ -348,12 +350,13 @@ def load_models():
         estimates = {row['file']: row for row in d.execute('select * from estimates')}
     models, rows = {}, read_list()
     with ThreadPoolExecutor(16) as pool:  # the models folder can be a slow network drive
-        stamps = pool.map(lambda row: (path := locate(row['file'])) and stamp(path), rows)
-    for row, found in zip(rows, stamps):
+        stamps = pool.map(lambda row: (path := locate(row['file'])) and (found := stamp(path)) and (found, *bambu.sizes(path, found)), rows)
+    for row, about in zip(rows, stamps):
+        found, plates, pieces = about or ('', 1, 1)
         known = estimates.get(row['file'])
         fresh = found and known and known['stamp'] == found
         models[row['sku']] = row | {
-            'label': label(row), 'found': bool(found), 'stamp': found or '', 'estimated': bool(fresh),
+            'label': label(row), 'one_off': row['file'].startswith(f'{ONE_OFFS}/'), 'plates': plates, 'pieces': pieces, 'found': bool(found), 'stamp': found or '', 'estimated': bool(fresh),
             'minutes': known['minutes'] if fresh else None, 'grams': known['grams'] if fresh else None,
             'fixed': bool(known['fixed']) if fresh else None}
     return models
@@ -424,8 +427,96 @@ def check_store():
     known = {row['sku'] for row in rows}
     return {
         'missing': [{'sku': sku, **names} for sku, names in live.items() if sku not in known],
-        'gone': sorted(known - set(live)),
+        'gone': sorted({row['sku'] for row in rows if not row['file'].startswith(f'{ONE_OFFS}/')} - set(live)),
         'without_sku': [{'product': title, 'variants': len(names), 'options': sorted(set(names))} for title, names in without_sku.items()]}
+
+
+# One-off files, and choosing what to print of a file
+
+def add_one_off(name, data):
+    """Keep a 3MF file in its own folder and in the model list. Return its SKU. The same file is only kept once."""
+    if not name.lower().endswith('.3mf'):
+        raise ValueError(f'{name} is not a 3MF file. Save it as a project in Bambu Studio, or download the 3MF.')
+    stem = re.sub(r'\s+', ' ', re.sub(r'[^\w .()-]', ' ', name[:-4].replace('_', ' '))).strip(' .')[:80].strip(' .') or 'Print'
+    folder = LIBRARY / ONE_OFFS
+    try:
+        folder.mkdir(exist_ok=True)
+        temp = folder / f'{uuid.uuid4()}.part'
+        temp.write_bytes(data)
+    except OSError as e:
+        raise ValueError(f'Cannot save in the models folder: {e}')
+    try:
+        try:
+            pieces = bambu.outline(temp, stamp(temp))
+        except (BadZipFile, KeyError, ValueError):
+            raise ValueError(f'{name} is not a Bambu Studio project. Open it in Bambu Studio, save it as a project and send that.')
+        if not pieces:
+            raise ValueError(f'{name} has nothing on its plates. If it is a sliced file, send the project itself.')
+        with listing:
+            rows, n = read_list(), 1
+            while True:
+                own = f'{stem} ({n})' if n > 1 else stem
+                target, linked = folder / f'{own}.3mf', f'{ONE_OFFS}/{own}.3mf'
+                row = next((row for row in rows if row['file'].lower() == linked.lower()), None)
+                same = target.is_file() and target.read_bytes() == data
+                if same and row:
+                    return row['sku']
+                if same or not row and not target.exists():
+                    break
+                n += 1
+            skus, first = {row['sku'] for row in rows}, 'ONEOFF-' + re.sub(r'[\W_]+', '-', own).strip('-')  # without '_', so that no colour is read from it
+            sku = next(sku for sku in (first, *(f'{first}-v{n}' for n in range(2, 1000))) if sku not in skus)
+            if not same:
+                os.replace(temp, target)
+            write_list([*rows, dict.fromkeys(FIELDS, '') | {'sku': sku, 'file': linked, 'product': own}])
+    finally:
+        temp.unlink(missing_ok=True)
+    start_estimates()
+    return sku
+
+
+def get_parts(body):
+    """Return what can be chosen of a model, or of an item in the queue: its plates with their objects."""
+    if body.get('item'):
+        about = next((item for item in load_items() if item['id'] == body['item']), None)
+    else:
+        about = load_models().get(body['sku'])
+    if not about:
+        raise ValueError('This is not in the list any more.')
+    path, pick = find(about | {'key': about.get('key') or about.get('sku')}), about.get('pick')
+    plates = bambu.outline(path, stamp(path))
+    if pick:
+        plates = [plate | {'objects': [one for one in plate['objects'] if one['id'] in pick['objects']]} for plate in plates if plate['number'] == pick['plate']]
+    with ZipFile(path) as z:
+        printer, wanted = printers({PROJECT: z.read(PROJECT)})
+    # Prints with fixed colours keep the settings of their file, so those have to be for the shop's printer
+    return {'plates': [plate | {'objects': [one | {'colour': bambu.shade(one['hexes'][0]) if one['hexes'] else ''} for one in plate['objects']]} for plate in plates], 'printer': '' if printer == wanted else printer}
+
+
+def fixed(objects):
+    """Whether these objects have more than one colour, so that they can only be printed as they were saved."""
+    return len({slot for one in objects for slot in one['slots']}) > 1 or any(one['painted'] for one in objects)
+
+
+def picks(body, plates):
+    """Return a pick for each plate that something was chosen of, or None for a file that is printed as a whole."""
+    chosen = body.get('picks') or [{'plate': plate['number'], 'objects': [one['id'] for one in plate['objects']]} for plate in plates]
+    found, known = [], {plate['number']: plate for plate in plates}
+    for pick in chosen:
+        plate = known.get(pick['plate'])
+        objects = [one for one in plate['objects'] if one['id'] in pick['objects']] if plate else []
+        if not objects or len(objects) != len(set(pick['objects'])):
+            raise ValueError('These parts are not in the file. Choose them again.')
+        whole = len(objects) == len(plate['objects'])
+        name = plate['name'] if whole and len(plates) > 1 else ', '.join(one['name'] for one in objects)
+        found.append({'plate': pick['plate'], 'objects': [one['id'] for one in objects], 'name': name if len(name) <= 80 else f'{len(objects)} parts',
+                      'all': whole and len(plates) == 1} | ({'colour': pick['colour']} if 'colour' in pick else {}))
+    return found
+
+
+def pick_key(file, pick):
+    """Return the name under which the estimate for a part of a file is kept."""
+    return f"{file}|{pick['plate']}|{','.join(pick['objects'])}"
 
 
 # Renaming the linked files and the objects inside them
@@ -440,7 +531,8 @@ def rename_plan():
     changes, seen = [], set()
     for row in read_list():
         path = locate(row['file']) if row['file'] else None
-        if not path or not row['product'] or path in seen:  # a file that two SKUs share is named after the first
+        # A file that two SKUs share is named after the first. One-offs keep the name they were sent with.
+        if not path or not row['product'] or path in seen or row['file'].startswith(f'{ONE_OFFS}/'):
             continue
         seen.add(path)
         stem = new_stem(row)
@@ -540,7 +632,7 @@ def left_to_print():
     with db() as d:
         return {row['id']: row['many'] for row in d.execute("""
             select id, min(to_send, quantity - coalesce((
-                select sum(copies) from prints where item = items.id and event in ('printed', 'stock')), 0)) as many
+                select sum(copies) from prints where item = items.id and event in ('printed', 'stock', 'split')), 0)) as many
             from items where many > 0""")}
 
 
@@ -560,6 +652,7 @@ def load_items():
         rows = [dict(row) for row in d.execute('select * from items order by date, id')]
         dues = dict(d.execute('select order_id, due from dues').fetchall())
         postage = {row['order_id']: row for row in d.execute('select * from postage')}
+        estimates = {row['file']: row for row in d.execute('select * from estimates')} if any(row['pick'] for row in rows) else {}
         average = d.execute('select avg(label) from postage').fetchone()[0] or 0
         for job in d.execute("select id, copies, parts from jobs where state = 'printed' order by date"):
             good = {part['item'] for part in job_parts(job) if not part['state']}
@@ -575,11 +668,17 @@ def load_items():
         model = models.get(item['key'], {})
         item['colour'] = shaded(model, item['colour'])
         item['hex'] = COLOURS[item['colour']][1] if item['colour'] else ''
-        for key in ('file', 'check', 'label', 'found', 'stamp', 'minutes', 'grams'):
+        for key in ('file', 'check', 'label', 'found', 'stamp', 'minutes', 'grams', 'estimated', 'plates', 'pieces'):
             item[key] = model.get(key)
+        pick = item['pick'] = json.loads(item['pick'] or 'null')
+        if pick:
+            known = estimates.get(pick_key(item['file'], pick))
+            fresh = item['estimated'] = bool(known and known['stamp'] == item['stamp'])
+            item |= {'minutes': known['minutes'] if fresh else None, 'grams': known['grams'] if fresh else None, 'plates': 1, 'pieces': len(pick['objects']),
+                     'title': f"{item['title']}: {pick['name']}", 'label': f"{item['label'] or item['title']}: {pick['name']}"}
         item['events'] = events.get(item['id'], [])
         item['left'] = left.get(item['id'], 0)
-        item['stock'] = 0 if item['channel'] == 'stock' else stock.get((item['key'], item['colour']), 0)
+        item['stock'] = 0 if item['channel'] == 'stock' or pick else stock.get((item['key'], item['colour']), 0)
         item['photos'] = pictures.get(item['id'], [])
         # For the whole order: what the customer paid for the postage, and what its label cost
         paid = None if item['channel'] in MANUAL else postage.get(item['order_id'])
@@ -588,8 +687,8 @@ def load_items():
             item['shipping'], item['shipping_from'] = paid['label'], 'label'
         elif paid and item['order_id'] in unsent:  # it is not bought yet
             item['shipping'], item['shipping_from'] = average, 'average'
-        waiting = item['channel'] != 'stock' and (item['left'] or item['to_send'] and item['channel'] != 'reprint')
-        item['due'] = '' if not waiting else item['channel'] != 'reprint' and dues.get(item['order_id']) or workdays(
+        waiting = item['channel'] not in ('stock', 'oneoff') and (item['left'] or item['to_send'] and item['channel'] != 'reprint')
+        item['due'] = '' if not waiting else (item['channel'] != 'reprint' or item['origin']) and dues.get(item['order_id']) or workdays(
             here(datetime.fromisoformat(item['date'])).date(), handling).isoformat()
         item['late'] = '' if not item['due'] or item['due'] > today else 'today' if item['due'] == today else 'late'
     return rows
@@ -617,33 +716,70 @@ def get_orders():
 
 
 def add_item(body):
-    """Add a reprint of a sold item, or a stock print of a model, to the queue."""
+    """Add a reprint of an item, or a print of a model, to the queue. With 'picks' it is only some parts of the file, with a line for
+    each plate. With 'replace', those take the place of copies of the item that are still in the queue."""
     copies = int(body['copies'])
     if not 1 <= copies <= 50:
         raise ValueError('Enter 1 to 50 copies.')
-    with db() as d:
-        if body.get('from'):
+    replace, models = body.get('replace'), load_models()
+    if body.get('from'):
+        with db() as d:
             sold = d.execute('select * from items where id = ?', [body['from']]).fetchone()
-            name = sold['order_name'].removesuffix(' reprint')
-            item = {key: sold[key] for key in ('title', 'variant', 'sku', 'order_id')} | {
-                'order_name': f'{name} reprint' if sold['channel'] != 'stock' else name, 'channel': MANUAL[sold['channel'] == 'stock']}
-        else:
-            model, colour = load_models()[body['sku']], body.get('colour', '')
-            if colour and colour not in COLOURS:
-                raise ValueError(f'{colour} is not one of the colours in config.json.')
-            item = {'title': model['product'] or model['sku'], 'sku': model['sku'], 'order_id': '', 'order_name': 'Stock',
-                    'variant': ' / '.join(filter(None, [colour.capitalize(), model['variant']])), 'channel': 'stock'}
-        item |= {'id': f'manual-{uuid.uuid4()}', 'date': now(), 'quantity': copies, 'to_send': copies, 'price': 0}
-        d.execute(f"insert into items ({', '.join(item)}) values ({', '.join(f':{key}' for key in item)})", item)
-    return {'id': item['id']}
+        if not sold:
+            raise ValueError('This is not in the list any more.')
+        name, own = sold['order_name'].removesuffix(' reprint'), sold['channel'] in MANUAL[1:]
+        key, colour = identify(sold['sku'], sold['variant'])
+        model, rest = models.get(key, {}), ' / '.join(option for option in sold['variant'].split(' / ') if option.lower() not in COLOURS)
+        item = {key: sold[key] for key in ('title', 'variant', 'sku', 'order_id', 'pick')} | {
+            'order_name': name if own or replace else f'{name} reprint', 'channel': sold['channel'] if own else 'reprint'}
+        if replace and copies > left_to_print().get(sold['id'], 0):
+            raise ValueError('There are not that many left in the queue.')
+    else:
+        model, colour, key = models[body['sku']], body.get('colour', ''), body['sku']
+        rest = model['variant']
+        item = {'title': model['product'] or model['sku'], 'sku': model['sku'], 'order_id': '', 'order_name': 'One-off' if model['one_off'] else 'Stock',
+                'variant': ' / '.join(filter(None, [colour.capitalize(), rest])), 'channel': 'oneoff' if model['one_off'] else 'stock', 'pick': None}
+    chosen = [None]
+    if body.get('picks') or model.get('plates', 1) > 1 and not item['pick']:
+        chosen = picks(body, get_parts({'item': body['from']} if body.get('from') else {'sku': body['sku']})['plates'])
+    lines = []
+    for pick in chosen:
+        line = item | {'id': f'manual-{uuid.uuid4()}', 'date': sold['date'] if replace else now(), 'quantity': copies, 'to_send': copies, 'price': 0,
+                       'origin': sold['id'] if replace else None}
+        wanted = pick.pop('colour', None) if pick else None
+        if (wanted or colour) and (wanted or colour) not in COLOURS:
+            raise ValueError(f'{wanted or colour} is not one of the colours in config.json.')
+        if wanted is not None and wanted != colour:
+            line |= {'sku': key, 'variant': ' / '.join(filter(None, [wanted.capitalize(), rest]))}
+        if pick and not (pick.pop('all') and not item['pick']):  # all of a file with one plate is an ordinary print
+            line['pick'] = json.dumps(pick)
+        lines.append(line)
+    with db() as d:
+        d.executemany(f"insert into items ({', '.join(lines[0])}) values ({', '.join(f':{key}' for key in lines[0])})", lines)
+        if replace:
+            d.execute("insert into prints (item, date, event, copies) values (?, ?, 'split', ?)", [sold['id'], now(), copies])
+    if any(line['pick'] for line in lines):
+        start_estimates()
+    return {'id': lines[0]['id'], 'ids': [line['id'] for line in lines]}
 
 
 def remove_item(body):
     with db() as d:
-        gone = d.execute(f"delete from items where id = ? and channel in {MANUAL}", [body['id']]).rowcount
-        if gone:
-            d.execute('delete from prints where item = ?', [body['id']])
+        row = d.execute(f"select origin from items where id = ? and channel in {MANUAL}", [body['id']]).fetchone()
+        if row:
+            forget(d, [body['id']])
+            # Once the last of the parts that took the place of an item is gone, that item is in the queue again
+            if row['origin'] and not d.execute('select 1 from items where origin = ?', [row['origin']]).fetchone():
+                d.execute("delete from prints where item = ? and event = 'split'", [row['origin']])
     return {}
+
+
+def forget(d, ids):
+    """Remove items that were added by hand, with the lines for their parts."""
+    for number in ids:
+        forget(d, [row['id'] for row in d.execute('select id from items where origin = ?', [number]).fetchall()])
+        d.execute('delete from prints where item = ?', [number])
+        d.execute('delete from items where id = ?', [number])
 
 
 def mark(body):
@@ -652,7 +788,9 @@ def mark(body):
     with db() as d:
         for item in (items[number] for number in body['ids']):
             if body['event'] == 'undo':
-                d.execute("delete from prints where item = ? and event in ('printed', 'stock')", [item['id']])
+                d.execute("delete from prints where item = ? and event in ('printed', 'stock', 'split')", [item['id']])
+                forget(d, [row['id'] for row in d.execute("""select id from items where origin = ? and id not in (
+                    select item from prints where event in ('printed', 'split'))""", [item['id']]).fetchall()])
                 d.execute('delete from stock where item = ?', [item['id']])  # used parts go back on the shelf
             elif body['event'] == 'stock':
                 part = item['key'], item['colour']
@@ -669,7 +807,7 @@ def mark(body):
             elif body['event'] == 'printed' and item['left']:
                 copies = min(item['left'], body.get('copies', {}).get(item['id'], item['left']))
                 d.execute("insert into prints (item, date, event, copies) values (?, ?, 'printed', ?)", [item['id'], date, copies])
-                if item['channel'] == 'stock':
+                if item['channel'] == 'stock' and not item['pick']:  # a part of a model is not one to sell
                     d.execute('insert into stock values (?, ?, ?, ?, ?)', [item['key'], item['colour'], copies, date, item['id']])
     return {'date': date}
 
@@ -844,7 +982,7 @@ def title(item, extra=''):
 
 def separate(item, copies):
     """Return a project for each copy, with its own object names."""
-    files = bambu.recolour(find(item), item['colour'])
+    files = bambu.recolour(find(item), item['colour'], item['pick'])
     return [bambu.name_objects(files, title(item, f' ({n} of {copies})' if copies > 1 else '')) for n in range(1, copies + 1)]
 
 
@@ -873,12 +1011,12 @@ def open_items(body):
         except bambu.TooBig as e:
             if len(chosen) > 1:
                 raise ValueError(f'{e} Untick it and open it on its own.')
-            files = bambu.name_objects(bambu.recolour(find(first), colour), title(first))
+            files = bambu.name_objects(bambu.recolour(find(first), colour, first['pick']), title(first))
             note = f'Only one fits on a plate. Print it {total} times.'
     elif colour:
-        files = bambu.name_objects(bambu.recolour(find(first), colour), title(first))
+        files = bambu.name_objects(bambu.recolour(find(first), colour, first['pick']), title(first))
     else:
-        files = bambu.name_objects(bambu.read(find(first)), title(first))
+        files = bambu.name_objects(bambu.read(find(first), first['pick']), title(first))
         printer, wanted = printers(files)
         if total > 1:
             note = f'Print it {total} times. '
@@ -911,6 +1049,7 @@ def one_plate(ids):
     chosen = [item for item in chosen if item['left']]
     if not chosen:
         raise ValueError('These are already printed.')
+    check_plates(chosen)
     with studio():
         names = [(item['id'], title(item, f" ({n} of {item['left']})" if item['left'] > 1 else '')) for item in chosen for n in range(1, item['left'] + 1)]
         if colour:
@@ -928,7 +1067,7 @@ def one_plate(ids):
                 n = (fitting + most + 1) // 2
             parts = [number for number, _ in parts[:fitting]]
         else:
-            files, parts = bambu.name_objects(bambu.read(find(chosen[0])), title(chosen[0])), [chosen[0]['id']]
+            files, parts = bambu.name_objects(bambu.read(find(chosen[0]), chosen[0]['pick']), title(chosen[0])), [chosen[0]['id']]
             printer, wanted = printers(files)
             if printer != wanted:
                 raise ValueError(f'{title(chosen[0])} is set up for {printer}. Open it in Bambu Studio and change the printer to {wanted}.')
@@ -952,6 +1091,13 @@ def one_plate(ids):
     name = re.sub(r'[^\w#-]+', '_', f"{len(parts)} {colour} {' '.join(orders)}")[:80].strip('_')
     return {'name': f'{name}.gcode.3mf', 'project': sliced, 'picture': picture, 'needs': needs, 'copies': copies, 'minutes': minutes,
             'grams': grams, 'later': later, 'parts': pieces}
+
+
+def check_plates(items):
+    """The printer gets one plate at a time, so of a file with several it has to be known which one."""
+    for item in items:
+        if item['plates'] and item['plates'] > 1:
+            raise ValueError(f"{title(item)} has {item['plates']} plates. Choose first which parts to print.")
 
 
 def new_items():
@@ -1130,7 +1276,8 @@ def print_now(body):
         machine.check_free()
         if not bed['taken'] or body.get('taken') != bed['taken'] or time.time() - bed['taken'] > PHOTO_AGE or machine.last_busy > bed['taken']:
             raise ValueError('This photo of the bed is too old. Take a new one first.')
-        _, colour = choose(body['ids'])
+        items, colour = choose(body['ids'])
+        check_plates(items)
         if colour:  # find out before slicing that the filament is missing
             machine.match([('PLA', COLOURS[colour][1])])
         progress.update(text='Slicing…', problem='', later=[])
@@ -1193,7 +1340,19 @@ def waiting_orders():
     orders = {}
     for row in rows:
         orders[row['order_id']] = orders.get(row['order_id'], 0) + left.get(row['id'], 0)
+    for number, missing in parts_missing().items():
+        if number in orders:
+            orders[number] += missing
     return orders
+
+
+def parts_missing():
+    """Return how many prints are left of the parts that took the place of a sold item, for each order."""
+    left, found = left_to_print(), {}
+    with db() as d:
+        for row in d.execute("select id, order_id from items where origin is not null and order_id != ''"):
+            found[row['order_id']] = found.get(row['order_id'], 0) + left.get(row['id'], 0)
+    return found
 
 
 def shipping_news():
@@ -1214,24 +1373,30 @@ def start_estimates():
     threading.Thread(target=estimate_models, daemon=True).start()
 
 
+def to_estimate():
+    """Return every model, and the parts of models in the queue."""
+    return [*((pick_key(item['file'], item['pick']), item, item['pick']) for item in load_items() if item['pick'] and item['left'] and item['file']),
+            *((model['file'], model, None) for model in load_models().values())]
+
+
 def estimate_models():
     """Slice each new or changed file once, one at a time, to learn its print time and weight."""
     if not estimating.acquire(blocking=False):
         return
     try:
         tried = set()
-        while todo := [m for m in load_models().values() if m['found'] and not m['estimated'] and (m['file'], m['stamp']) not in tried]:
-            model = todo[0]
+        while todo := [(name, m, pick) for name, m, pick in to_estimate() if m['found'] and not m['estimated'] and (name, m['stamp']) not in tried]:
+            name, model, pick = todo[0]
             try:
-                result = bambu.estimate(locate(model['file']))
+                result = bambu.estimate(locate(model['file']), pick)
             except bambu.Offline:
                 time.sleep(60)
                 continue
             except Exception:
                 result = None, None, None
-            tried.add((model['file'], model['stamp']))
+            tried.add((name, model['stamp']))
             with db() as d:
-                d.execute('insert or replace into estimates values (?, ?, ?, ?, ?)', [model['file'], model['stamp'], *result])
+                d.execute('insert or replace into estimates values (?, ?, ?, ?, ?)', [name, model['stamp'], *result])
     finally:
         estimating.release()
 
@@ -1249,7 +1414,7 @@ def trusted(host):
 
 GET = {'/api/settings': get_settings, '/api/printer': get_printer, '/api/studio': get_studio, '/api/stock': get_stock, '/api/filament': get_filament, '/api/queue': get_queue,
        '/api/orders': get_orders, '/api/models': get_models, '/api/rename': lambda: {'changes': rename_plan()}}
-POST = {'/api/open': open_items, '/api/mark': mark, '/api/add': add_item, '/api/remove': remove_item, '/api/model': save_model,
+POST = {'/api/open': open_items, '/api/mark': mark, '/api/add': add_item, '/api/parts': get_parts, '/api/remove': remove_item, '/api/model': save_model,
         '/api/model-delete': delete_model, '/api/store': lambda body: check_store(), '/api/rename': lambda body: rename_files(),
         '/api/rename-undo': lambda body: undo_rename(), '/api/filament': set_filament,
         '/api/stock': change_stock, '/api/studio': set_studio,
@@ -1301,9 +1466,10 @@ class Handler(BaseHTTPRequestHandler):
             name, kind = PAGES[url.path]
             self.reply(200, (HERE / name).read_bytes(), kind)
         elif url.path == '/preview':  # the address holds the file's stamp, so a changed file is fetched again
-            path = locate(parse_qs(url.query).get('file', [''])[0])
+            query = parse_qs(url.query)
+            path = locate(query.get('file', [''])[0])
             try:
-                self.reply(200, bambu.preview(path), 'image/png', 'max-age=31536000')
+                self.reply(200, bambu.preview(path, int(query.get('plate', ['1'])[0])), 'image/png', 'max-age=31536000')
             except Exception:
                 self.reply(404, {'error': 'No preview'})
         elif url.path == '/video' and machine:
@@ -1337,7 +1503,7 @@ class Server(ThreadingHTTPServer):
 with db() as d:
     d.executescript(TABLES)
     for table, column, kind in (('offers', 'message', 'text'), ('prints', 'reason', 'text'), ('prints', 'job', 'text'), ('jobs', 'parts', 'text'),
-                                ('postage', 'label', 'real')):
+                                ('postage', 'label', 'real'), ('items', 'pick', 'text'), ('items', 'origin', 'text')):
         if column not in {row['name'] for row in d.execute(f'pragma table_info({table})')}:
             d.execute(f'alter table {table} add column {column} {kind}')
 

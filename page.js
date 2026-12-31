@@ -21,6 +21,8 @@ const ICONS = {
   undo: 'M9 14L4 9l5-5M4 9h10a6 6 0 0 1 0 12h-3',
   queue: 'M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01',
   printer: 'M4 3h16v18H4zM4 8h16M12 8v4M9.5 12h5M8 17.5h8',
+  oneoffs: 'M12 3l2.6 5.9 6.4.6-4.8 4.3 1.4 6.3L12 16.8 6.4 20.1l1.4-6.3L3 9.5l6.4-.6z',
+  parts: 'M4 4h7v7H4zM13 13h7v7h-7zM16.5 4v7M13 7.5h7M4 16.5h7',
   orders: 'M6 8h12l1 13H5zM9 8V6a3 3 0 0 1 6 0v2',
   stock: 'M3 8l9-5 9 5v8l-9 5-9-5zM3 8l9 5 9-5M12 13v8',
   filament: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6M21 12v9h-9',
@@ -44,7 +46,7 @@ const day = date => new Date(date).toLocaleDateString('en-GB', { day: 'numeric',
 const sum = (list, value) => list.reduce((total, x) => total + (value(x) || 0), 0)
 const capital = text => text.charAt(0).toUpperCase() + text.slice(1)
 const dot = hex => h('span', { className: 'dot', style: hex ? `background:${hex}` : 'border-style:dashed' })
-const channel = name => ({ ebay: 'eBay', web: 'Online store', reprint: 'Reprint', stock: 'Stock' })[name] || name
+const channel = name => ({ ebay: 'eBay', web: 'Online store', reprint: 'Reprint', stock: 'Stock', oneoff: 'One-off' })[name] || name
 const money = (value, currency) => value.toLocaleString('en-GB', { style: 'currency', currency: currency || 'GBP' })
 const pieces = items => sum(items, i => i.quantity), income = items => sum(items, i => i.quantity * i.price)
 // Costs from the settings: of printing one item, and all that one item sold in an order of 'many' brings in and costs
@@ -75,7 +77,7 @@ function profitDialog(lines) {
     empty.length > 0 && h('p', { className: 'soft' }, `Not counted, because it is empty in Settings: ${empty.join(', ')}.`),
     h('p', { className: 'soft' }, 'Weights and times are estimates from slicing.')].filter(Boolean), [])
 }
-const manual = item => ['reprint', 'stock'].includes(item.channel)
+const manual = item => ['reprint', 'stock', 'oneoff'].includes(item.channel)
 
 function duration(minutes) {
   if (minutes < 60) return `${Math.round(minutes)} min`
@@ -142,10 +144,10 @@ function tint(img, hex, size) {
 function picture(item, size = 160) {
   if (!item.stamp) return h('div', { className: 'thumb none' }, '?')
   const img = h('img', { className: 'thumb', alt: '', loading: 'lazy' })
-  const key = [item.file, item.stamp, item.hex, size].join('|')
+  const plate = item.pick?.plate || item.plate || 1, key = [item.file, item.stamp, plate, item.hex, size].join('|')
   if (item.hex) img.addEventListener('load', () => { if (!tinted.has(key)) tinted.set(key, tint(img, item.hex, size)); img.src = tinted.get(key) }, { once: true })
   img.onerror = () => img.replaceWith(h('div', { className: 'thumb none' }, '?'))
-  img.src = tinted.get(key) || `/preview?file=${encodeURIComponent(item.file)}&v=${item.stamp}`
+  img.src = tinted.get(key) || `/preview?file=${encodeURIComponent(item.file)}&plate=${plate}&v=${item.stamp}`
   return img
 }
 
@@ -245,16 +247,18 @@ function jobRow(item) {
     const el = h('button', { type: 'button', className: `icon ${name}`, title: text, 'aria-label': `${text}: ${what}`, onclick: () => work(el) }, icon(name), h('span', { className: 'word' }, short))
     acts.append(el)
   }
+  const choose = el => run(el, () => partsDialog(item, { from: item.id, replace: true }))
   if (spare > 0) { const use = button(spare > 1 ? `Use ${spare} from stock` : 'Use stock', () => mark([item.id], 'stock', use)); acts.append(use) }
   if (!item.found) acts.append(button('Link a model', () => editModel({ sku: item.key, product: item.title, variant: variantOnly(item) }, showQueue)))
   if (item.found && machine.slots) {
-    const print = labelled('print', 'Print', () => printerDialog([item]))
+    const print = labelled('print', 'Print', () => item.plates > 1 ? choose(print) : printerDialog([item]))
     print.setAttribute('aria-label', `Print now: ${what}`)
     print.disabled = machine.busy
     print.title = machine.busy ? 'The printer is busy' : 'Print now on the printer'
     acts.append(print)
   }
   if (item.found) quick('open', 'Open in Bambu Studio', 'Open', el => open([item.id], el))
+  if (item.found && item.pieces > 1) quick('parts', 'Print only some plates or parts', 'Parts', choose)
   quick('tick', 'Mark as printed', 'Printed', el => mark([item.id], 'printed', el))
   quick('cross', 'It failed', 'Failed', () => failDialog(`${item.title} failed`, item.left, (reason, many) => call('/api/mark', { ids: [item.id], event: 'failed', copies: { [item.id]: many }, reason })))
   if (manual(item)) quick('bin', 'Remove', 'Remove', el => run(el, async () => { await call('/api/remove', { id: item.id }); await showQueue() }))
@@ -266,6 +270,7 @@ function jobRow(item) {
       h('div', { className: 'soft' }, [item.order_name, age(item), channel(item.channel), item.late === 'late' && `was due ${weekday(item.due)}`].filter((x, i, all) => x && all.indexOf(x) === i).join(' · ')),
       item.note && queue.find(i => i.left && i.order_id === item.order_id) === item && h('div', { className: 'note' }, `Customer note: ${item.note}`),
       item.more > 0 && h('div', { className: 'soft bad' }, 'This order has more than 30 lines. Check the rest in Shopify.'),
+      item.plates > 1 && h('div', { className: 'soft warn' }, `${item.plates} plates: choose what to print first`),
       !item.found && h('div', { className: 'soft bad' }, item.check || (item.file ? `Cannot find ${item.file}` : 'No model linked'))),
     h('div', { className: 'right' },
       h('div', { className: 'big' }, `×${item.left}`),
@@ -277,7 +282,7 @@ function jobRow(item) {
 
 /** An order with printed items that still has to be sent. */
 function readyCard(lines) {
-  const first = lines[0], order = queue.filter(i => i.order_id === first.order_id && !manual(i)), rest = sum(order, i => i.left)
+  const first = lines[0], order = queue.filter(i => i.order_id === first.order_id && (!manual(i) || i.origin)), rest = sum(order, i => i.left)
   return h('li', { className: 'card ready' },
     h('div', { className: 'head' }, h('span', { className: 'title' }, first.order_name), h('span', { className: `pill ${rest ? '' : 'good'}` }, rest ? `${rest} more to print` : 'Ready to pack'),
       first.due && h('span', { className: `soft end ${{ late: 'bad', today: 'warn' }[first.late] || ''}` }, `${{ late: 'Late: was due', today: 'Send today,' }[first.late] || 'Send by'} ${weekday(first.due)}`)),
@@ -287,7 +292,7 @@ function readyCard(lines) {
     }),
     first.note && h('p', { className: 'note' }, `Customer note: ${first.note}`),
     !rest && h('div', { className: 'bar' }, h('a', { className: 'button main', href: `https://admin.shopify.com/store/${store}/orders/${first.order_id}`, target: '_blank', rel: 'noopener', title: 'Opens the order in Shopify' }, 'Buy label'),
-      sending && button('Mark as sent', () => sentDialog(order))))
+      sending && button('Mark as sent', () => sentDialog(lines))))
 }
 
 /** The heading that a print goes under. The server sorts the queue by the day to send. */
@@ -310,17 +315,18 @@ function drawQueue() {
   const ready = sum([...Map.groupBy(todo.filter(i => i.stock), i => `${i.key}|${i.colour}`).values()], items => Math.min(items[0].stock, sum(items, i => i.left)))
   const needs = [...groups].filter(([colour, items]) => colour in filament && sum(items, i => i.left * i.grams) > filament[colour])
   const one = chosen.length === 1 || chosen.every(i => i.found && i.hex && i.colour === chosen[0].colour)
+  const several = chosen.some(i => i.plates > 1)
   const main = button('Open in Bambu Studio', () => open(chosen.map(i => i.id), main))
   main.disabled = !one || !chosen[0]?.found
   const direct = button(`Print ${sum(chosen, i => i.left)} now`, () => printerDialog(chosen), 'main')
-  direct.disabled = main.disabled || !machine.slots || machine.busy
+  direct.disabled = main.disabled || several || !machine.slots || machine.busy
   const own = chosen.filter(manual), orders = chosen.length - own.length
   const remove = button(`Remove ${own.length}`, () => confirm(`Remove ${plural(own.length, 'item')} from the queue?${orders ? ' The ticked shop orders stay.' : ''}`) && run(remove, async () => {
     try { for (const { id } of own) await call('/api/remove', { id }) } finally { await showQueue() }
   }))
   const every = todo.every(i => ticked.has(i.id)), printed = button('Mark printed', () => mark(chosen.map(i => i.id), 'printed', printed))
   const tickAll = (items, all) => { ticked.clear(); if (!all) items.forEach(i => ticked.add(i.id)); drawQueue() }
-  const why = [!one && 'Only prints of one colour can go together.', one && machine.busy && 'The printer is busy.', own.length > 0 && orders > 0 && 'Shop orders cannot be removed.'].filter(Boolean).join(' ')
+  const why = [!one && 'Only prints of one colour can go together.', one && machine.busy && 'The printer is busy.', one && several && 'Choose the parts first of files with several plates.', own.length > 0 && orders > 0 && 'Shop orders cannot be removed.'].filter(Boolean).join(' ')
   const packs = [...Map.groupBy(done, i => i.order_id).values()]
   badge('queue', copies || '')
   const waiting = h('section', { hidden: !done.length }, h('h2', {}, `Waiting to be sent (${packs.length})`), h('ul', {}, packs.map(readyCard)))
@@ -357,7 +363,8 @@ async function showQueue() {
 
 // Printing again, or for stock
 const colourOptions = none => [...Object.keys(colours).map(name => h('option', { value: name }, capital(name))), h('option', { value: '' }, none)]
-function printDialog(item, body) {
+function printDialog(item, body, el) {
+  if (item.found && (item.pieces > 1 || item.one_off)) return run(el, () => partsDialog(item, body))
   const copies = h('input', { type: 'number', min: 1, max: 50, value: 1 })
   const colour = body.sku && !item.fixed && h('select', {}, colourOptions('As saved in the file'))
   if (colour && item.colour) colour.value = item.colour
@@ -365,6 +372,66 @@ function printDialog(item, body) {
   const later = button('Add to queue', () => run(later, async () => { await add(); dialog.close(); say(`Added to the queue.${body.sku ? ' Once you mark it Printed, it counts as stock.' : ''}`) }), 'main')
   const now = button('Open now', async () => { const id = await run(now, add); if (id) { dialog.close(); open([id]) } })
   show(`Print ${item.label || item.title}`, [colour && h('label', {}, 'Colour', colour), h('label', {}, 'Copies', copies)].filter(Boolean), [later, now])
+}
+
+/** Choose which plates and parts of a file to print. Each plate becomes a line in the queue, with its own colour. */
+async function partsDialog(item, body) {
+  const { plates, printer } = await call('/api/parts', body.from ? { item: body.from } : { sku: body.sku }), names = Object.keys(colours)
+  const copies = h('input', { type: 'number', min: 1, max: body.replace ? item.left : 50, value: body.replace ? item.left : 1 }), hint = h('p', { className: 'soft', role: 'status' })
+  const groups = plates.map(plate => {
+    const on = new Set(plates.length > 1 && !body.replace ? [] : plate.objects.map(one => one.id)), box = h('section', { className: 'card' })
+    const chosen = () => plate.objects.filter(one => on.has(one.id)), fixed = () => new Set(chosen().flatMap(one => one.slots)).size > 1 || chosen().some(one => one.painted)
+    const colour = h('select', { 'aria-label': `Colour of ${plate.name}` }, names.map(name => h('option', { value: name }, capital(name))), !printer && h('option', { value: '' }, 'As saved in the file'))
+    colour.value = item.colour || plate.objects[0].colour || names[0]
+    const note = h('p', { className: 'soft', style: 'margin:0' })
+    const all = h('input', { type: 'checkbox', onchange: () => { plate.objects.forEach(one => on[all.checked ? 'add' : 'delete'](one.id)); update() } })
+    const parts = plate.objects.map(one => ({ one, tick: h('input', { type: 'checkbox', onchange: () => { on[on.has(one.id) ? 'delete' : 'add'](one.id); update() } }) }))
+    const draw = () => {
+      all.checked = on.size === plate.objects.length
+      all.indeterminate = on.size > 0 && !all.checked
+      parts.forEach(({ one, tick }) => { tick.checked = on.has(one.id) })
+      box.classList.toggle('on', on.size > 0)
+      colour.hidden = !on.size || fixed()
+      note.textContent = on.size && fixed() ? `More than one colour, so it prints as saved.${printer ? ` It is set up for ${printer}: open it in Bambu Studio and change the printer first.` : ''}` : ''
+    }
+    box.append(picture({ ...item, hex: '', pick: null, plate: plate.number }, 320), h('label', { className: 'tickline title' }, all, plate.name),
+      ...(parts.length > 1 ? parts.map(({ one, tick }) => h('label', { className: 'tickline part' }, tick, h('span', { className: 'wrap' }, one.hexes.map(hex => [dot(hex.slice(0, 7)), ' ']).flat(), one.name))) : [h('p', { className: 'soft wrap' }, plate.objects[0].name)]), colour, note)
+    return { box, draw, pick: () => on.size > 0 && { plate: plate.number, objects: [...on], colour: fixed() ? '' : colour.value } }
+  })
+  const picks = () => groups.map(group => group.pick()).filter(Boolean)
+  const later = button(body.replace ? 'Print only these' : 'Add to queue', () => run(later, async () => {
+    const { ids } = await call('/api/add', { ...body, picks: picks(), copies: Number(copies.value) })
+    ticked.delete(body.from)
+    dialog.close()
+    say(`${plural(ids.length, 'print')} added to the queue.`)
+    if (currentPage() === 'queue' || currentPage() === 'oneoffs') await pages[currentPage()]()
+  }), 'main')
+  const update = () => {
+    groups.forEach(group => group.draw())
+    const many = picks().length
+    later.disabled = !many
+    hint.textContent = !many ? 'Tick what you want to print.' : body.replace ? 'These take the place of the whole print in the queue. What you leave out counts as done.' : many > 1 ? `This adds ${many} prints, one for each plate.` : ''
+  }
+  update()
+  show(`Print ${item.label || item.title}`, [h('div', { className: 'plates' }, groups.map(group => group.box)), h('label', {}, 'Copies', copies), hint], [later], plates.length > 1)
+}
+
+// One-offs: files that were sent through Discord
+async function showOneoffs() {
+  const [{ models, files }, { items }] = await Promise.all([call('/api/models'), call('/api/orders')])
+  if (currentPage() !== 'oneoffs') return
+  const own = models.filter(m => m.one_off).reverse()
+  draw(h('p', { className: 'soft' }, 'Send a 3MF file to the bot in Discord with /print, and it appears here and on the Models page. The files are in the One-offs folder of your models.'),
+    own.length ? h('ul', {}, own.map(m => {
+      const lines = items.filter(i => i.key === m.sku), left = sum(lines, i => i.left), made = lines.flatMap(i => i.events.filter(e => e.event === 'printed'))
+      const print = button('Print', () => printDialog(m, { sku: m.sku }, print), 'main')
+      print.disabled = !m.found
+      return h('li', { className: 'card' }, h('div', { className: 'line' }, peek(m),
+        h('div', { className: 'wrap' }, h('div', { className: 'title' }, m.label || m.sku), h('div', { className: `soft ${m.found ? '' : 'bad'}` }, m.found ? [m.plates > 1 && plural(m.plates, 'plate'), plural(m.pieces, 'part'), m.minutes && `about ${duration(m.minutes)}, ${weight(m.grams)}`].filter(Boolean).join(' · ') : `Cannot find ${m.file}`),
+          h('div', { className: 'soft' }, made.length ? `Printed ${plural(sum(made, e => e.copies), 'time')}, last on ${day(made.map(e => e.date).sort().at(-1))}` : 'Not printed yet')),
+        h('div', {}, left > 0 && h('a', { className: 'pill good', href: '#queue' }, `${left} in the queue`)),
+        h('div', { className: 'bar' }, print, button('Edit', () => editModel(m, showOneoffs, files), 'quiet'))))
+    })) : h('p', { className: 'empty' }, 'No one-offs yet.'))
 }
 
 // Orders
@@ -375,7 +442,7 @@ async function showOrders() {
   const list = h('ul'), more = button('Show more', () => { limit += 40; draw() })
   let limit = 40, kind = 'all'
   const orders = [...Map.groupBy(items.reverse(), i => i.order_id && !manual(i) ? i.order_id : i.id).values()]
-  const kinds = [['all', 'All', () => true], ['open', 'To send', lines => orderState(lines) === 'To send'], ['sent', 'Sent', lines => orderState(lines) === 'Sent'], ['own', 'Reprints and stock', lines => manual(lines[0])]]
+  const kinds = [['all', 'All', () => true], ['open', 'To send', lines => orderState(lines) === 'To send'], ['sent', 'Sent', lines => orderState(lines) === 'Sent'], ['own', 'Reprints, stock and one-offs', lines => manual(lines[0])]]
   const filters = h('div', { className: 'bar', role: 'group', 'aria-label': 'Show' })
   function draw() {
     const words = search.value.toLowerCase().split(/\s+/).filter(Boolean)
@@ -410,7 +477,7 @@ function orderCard(lines, store, whole) {
       return h('div', { className: 'line shots' }, h('div', { className: 'pair' }, peek(item), item.photos.slice(-1).map(photo)),
         h('div', { className: 'wrap' }, h('div', {}, item.title), h('div', { className: 'soft' }, dot(item.hex), ` ${item.variant || item.sku}`, shade(item), failed > 0 && h('span', { className: 'bad' }, ` · ${failed} failed`))),
         h('div', { className: 'big' }, `×${item.quantity}`),
-        h('button', { type: 'button', disabled: !item.found, title: item.found ? '' : 'No model is linked to this SKU', onclick: () => printDialog(item, { from: item.id }) }, 'Print again'))
+        h('button', { type: 'button', disabled: !item.found, title: item.found ? '' : 'No model is linked to this SKU', onclick: e => printDialog(item, { from: item.id }, e.target) }, 'Print again'))
     }))
 }
 
@@ -430,7 +497,7 @@ async function showModels() {
       h('div', { className: 'wrap' }, h('div', { className: 'title' }, m.label || m.sku), h('div', { className: 'soft' }, m.sku),
         h('div', { className: `soft ${m.found ? '' : 'bad'}` }, m.found ? m.file : m.file ? `Cannot find ${m.file}` : 'No file'), m.shade && h('div', { className: 'soft' }, dot(colours[m.shade]), ` Sold as ${m.shade.split(' ').pop()}, printed in ${m.shade}`), m.check && h('div', { className: 'soft' }, `Note: ${m.check}`)),
       h('div', { className: 'soft right' }, m.minutes ? [h('div', {}, duration(m.minutes)), h('div', {}, weight(m.grams))] : m.found ? 'no estimate' : ''),
-      h('div', { className: 'bar' }, h('button', { type: 'button', disabled: !m.found, onclick: () => printDialog(m, { sku: m.sku }) }, 'Print'),
+      h('div', { className: 'bar' }, h('button', { type: 'button', disabled: !m.found, onclick: e => printDialog(m, { sku: m.sku }, e.target) }, 'Print'),
         button('Edit', () => editModel(m, showModels, data.files), 'quiet'))))))
   }
   search.oninput = filter.onchange = draw
@@ -612,7 +679,7 @@ async function showStock() {
       return h('li', { className: 'card' }, h('div', { className: 'line' }, peek(i),
         h('div', { className: 'wrap' }, h('div', { className: 'title' }, i.label || i.sku), h('div', { className: 'soft' }, dot(i.hex), ` ${capital(i.colour) || 'Fixed colours'} · ${i.sku}`)),
         h('div', { className: 'count' }, step('−', -1, 'One less'), count, step('+', 1, 'One more')),
-        h('button', { type: 'button', disabled: !i.found, onclick: () => printDialog(i, { sku: i.sku }) }, 'Print more')))
+        h('button', { type: 'button', disabled: !i.found, onclick: e => printDialog(i, { sku: i.sku }, e.target) }, 'Print more')))
     })) : h('p', { className: 'empty' }, 'Nothing on the shelf yet.'))
 }
 
@@ -830,7 +897,7 @@ async function showStudio() {
 }
 
 // Pages
-const pages = { queue: showQueue, printer: showPrinter, stock: showStock, orders: showOrders, models: showModels, filament: showFilament, stats: showStats }
+const pages = { queue: showQueue, printer: showPrinter, oneoffs: showOneoffs, stock: showStock, orders: showOrders, models: showModels, filament: showFilament, stats: showStats }
 const currentPage = () => pages[location.hash.slice(1)] ? location.hash.slice(1) : 'queue'
 async function load() {
   for (const link of document.querySelectorAll('nav a')) link.hash === `#${currentPage()}` ? link.setAttribute('aria-current', 'page') : link.removeAttribute('aria-current')

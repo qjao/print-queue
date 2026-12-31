@@ -70,6 +70,13 @@ label input, label select { width: 100%; font-size: 16px; color: var(--text); }
 .chip { display: inline-flex; align-items: center; gap: 8px; min-height: 36px; padding: 0 14px; border: 1px solid var(--line); border-radius: 99px; background: var(--card); font-weight: 500; }
 .chip[aria-pressed=true] { color: var(--accent); background: var(--glow); border-color: var(--accent); }
 
+.plates { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(240px, 100%), 1fr)); gap: 12px; margin-bottom: 14px; }
+.plates .card { padding: 12px; }
+.plates .card.on { border-color: var(--accent); }
+.plates .thumb { max-height: 180px; margin-bottom: 10px; }
+.plates .tickline { margin-bottom: 6px; }
+.plates .part { font-size: 14px; }
+
 /* Text and small pieces */
 .soft { color: var(--soft); font-size: 14px; }
 .bad { color: var(--bad); }

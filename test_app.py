@@ -32,6 +32,8 @@ assert all(map(app.trusted, ours)) and not any(map(app.trusted, ('evil.example',
 
 supported, eared, plain, big = (linked[sku] for sku in ('NGC_SD2SP2_por', 'PSP_1000', 'GBA', 'PS2_FAT'))
 
+kit, two = (next(app.LIBRARY.rglob(name)) for name in ('order 1115.3mf', '4x1+One+Touch+Base+Stand.3mf'))  # 4 plates, the last in two colours; and 2 plates
+
 
 def shapes(project):
     """Vertex count of every mesh that the project's objects use."""
@@ -80,6 +82,20 @@ with tempfile.TemporaryDirectory() as folder:
     assert objects.count('key="brim_type" value="brim_ears"') == len(shapes(ZipFile(eared)))
     assert set(re.findall(r'key="extruder" value="(\d+)"', objects)) == {str(slot)}
     must_fail(lambda: bambu.arrange(bambu.combine([bambu.recolour(source, 'blue') for source in (eared, big)])), 'Too big')
+
+    # some of a file: only those objects are left, at the same place on the only plate
+    full = bambu.outline(kit, app.stamp(kit))
+    assert [len(plate['objects']) for plate in full] == [4, 6, 1, 2] and bambu.sizes(kit, '') == (4, 13)
+    assert app.fixed(full[3]['objects']) and not app.fixed(full[3]['objects'][:1]) and not app.fixed(full[1]['objects'])
+    whole = {'plate': 4, 'objects': [one['id'] for one in full[3]['objects']]}
+    must_fail(lambda: bambu.recolour(kit, 'blue', whole), 'more than one colour')
+    must_fail(lambda: bambu.read(kit, {'plate': 1, 'objects': whole['objects']}), 'has changed')
+    some = bambu.recolour(kit, 'blue', {'plate': 4, 'objects': whole['objects'][1:]})
+    assert bambu.object_names(some[bambu.MODEL])[0] == full[3]['objects'][1]['name'] and some[bambu.MODEL].count('<object id=') == 1
+    where = [float(x) for x in bambu.picture.attribute(re.search('<item [^>]*>', some[bambu.ROOT].decode())[0], 'transform').split()[9:11]]
+    assert all(0 < x < 256 for x in where), where
+    made = bambu.objects(bambu.studio('/slice', some))
+    assert [name for name, _, _ in made] == [full[3]['objects'][1]['name']], made
 
     # the picture of the plate: Bambu Studio's own if there is one, else ours, which shows the same places as filled
     sliced = bambu.studio('/slice', bambu.arrange(bambu.combine(parts[2:]))[0])
@@ -328,6 +344,62 @@ with tempfile.TemporaryDirectory() as folder:
     must_fail(lambda: app.set_filament({'kind': 'PLA Matte', 'hex': '#123456', 'grams': 1000}), 'Choose')
     must_fail(lambda: app.set_filament({'id': 'A1', 'grams': 'nan'}), 'grams')
     app.machine = machine
+
+    # a one-off file: in its own folder, in the list, and only once. Each of its plates is a line in the queue.
+    before, data = app.read_list(), two.read_bytes()
+    must_fail(lambda: app.add_one_off('x.stl', b''), 'not a 3MF')
+    must_fail(lambda: app.add_one_off('x.3mf', b'nothing'), 'not a Bambu Studio project')
+    sku = app.add_one_off('../My_stand_black.3mf', data)
+    assert (app.LIBRARY / 'One-offs/My stand black.3mf').read_bytes() == data and app.identify(sku, '') == (sku, ''), sku
+    assert app.add_one_off('My_stand_black.3mf', data) == sku and len(app.read_list()) == len(before) + 1
+    other = app.add_one_off('My_stand_black.3mf', kit.read_bytes())
+    assert other != sku and app.load_models()[other]['file'] == 'One-offs/My stand black (2).3mf'
+    assert sorted(path.name for path in (app.LIBRARY / 'One-offs').iterdir()) == ['My stand black (2).3mf', 'My stand black.3mf']
+    assert not any(change['sku'].startswith('ONEOFF') for change in app.rename_plan())
+    find = lambda number: next((item for item in app.load_items() if item['id'] == number), None)
+    first, second = (find(number) for number in app.add_item({'sku': sku, 'colour': 'red', 'copies': 1})['ids'])
+    assert [(i['channel'], i['order_name'], i['colour'], i['label'], i['due'], i['pick']['plate']) for i in (first, second)] == [
+        ('oneoff', 'One-off', 'red', f'My stand black: {name}', '', n) for n, name in ((1, 'Display Stand Base'), (2, 'Card Holder'))]
+    app.mark({'ids': [first['id']], 'event': 'printed'})
+    assert not find(first['id'])['left'] and not any(key[0] == sku for key in app.stock_left())
+    plate = app.one_plate([second['id']])
+    assert plate['minutes'] > 5 and plate['copies'] == {second['id']: 1} and [part['name'] for part in plate['parts']] == ['One-off My stand black: Card Holder']
+    app.to_estimate, todo = lambda: [t for t in todo() if t[0] == app.pick_key(second['file'], second['pick'])], app.to_estimate
+    app.estimate_models()
+    app.to_estimate = todo
+    assert find(second['id'])['minutes'] == plate['minutes'] and not find(first['id'])['minutes']
+    parts = [one['id'] for one in app.get_parts({'sku': other})['plates'][0]['objects']]
+    must_fail(lambda: app.add_item({'sku': other, 'copies': 1, 'picks': [{'plate': 1, 'objects': ['99:0']}]}), 'not in the file')
+    must_fail(lambda: app.add_item({'sku': other, 'copies': 1, 'picks': [{'plate': 1, 'objects': parts, 'colour': 'pink'}]}), 'not one of the colours')
+    blue, red = (find(number) for number in app.add_item({'sku': other, 'copies': 2, 'picks': [
+        {'plate': 1, 'objects': parts[:2], 'colour': 'blue'}, {'plate': 3, 'objects': [app.get_parts({'sku': other})['plates'][2]['objects'][0]['id']], 'colour': 'red'}]})['ids'])
+    assert (blue['colour'], blue['pieces'], blue['left'], red['colour'], red['pieces']) == ('blue', 2, 2, 'red', 1)
+    again = find(app.add_item({'from': blue['id'], 'copies': 1})['id'])  # the same parts once more
+    assert again['pick'] == blue['pick'] and again['channel'] == 'oneoff' and again['colour'] == 'blue'
+
+    # a sold item of which only some parts are still needed: those take its place, and the order waits for them
+    app.save_model({'sku': 'KIT', 'file': 'One-offs/My stand black.3mf', 'product': 'Kit'})
+    with app.db() as d:
+        d.execute("insert into items (id, order_name, order_id, date, title, variant, sku, quantity, to_send, price, channel, note) values ('K', '#7', '7', ?, 'Kit', 'Black', 'KIT_black', 2, 2, 5, 'web', '')", [app.now()])
+    must_fail(lambda: app.one_plate(['K']), 'has 2 plates')
+    choice = app.get_parts({'item': 'K'})['plates'][1]
+    only = {'from': 'K', 'replace': True, 'picks': [{'plate': 2, 'objects': [choice['objects'][0]['id']]}]}
+    must_fail(lambda: app.add_item(only | {'copies': 3}), 'not that many')
+    part = app.add_item(only | {'copies': 2})['id']
+    assert (find('K')['left'], find(part)['left'], find(part)['order_name'], find(part)['colour']) == (0, 2, '#7', 'black') and find(part)['due'] == find('K')['due'] != ''
+    assert app.waiting_orders()['7'] == 2
+    must_fail(lambda: app.mark_sent({'order_id': '7'}), 'Not everything')
+    app.remove_item({'id': part})
+    assert find('K')['left'] == 2 and app.waiting_orders()['7'] == 2 and not find(part)
+    part = app.add_item(only | {'copies': 2})['id']
+    app.mark({'ids': ['K'], 'event': 'undo'})
+    assert find('K')['left'] == 2 and not find(part)
+    part = app.add_item(only | {'copies': 2})['id']
+    app.mark({'ids': [part], 'event': 'printed'})
+    assert app.waiting_orders()['7'] == 0 and find('K')['left'] == 0
+    with app.db() as d:
+        d.execute("delete from items where channel = 'oneoff' or order_id = '7'")
+    app.write_list(before)
 
     # a model that is sold as blue, but printed in sky blue
     app.save_model({'sku': 'SKY', 'file': 'Stands/two parts.3mf', 'product': 'Sky'})

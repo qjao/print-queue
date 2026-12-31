@@ -3,7 +3,9 @@ import html
 import io
 import itertools
 import json
+import math
 import re
+from functools import lru_cache
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlencode
@@ -21,7 +23,9 @@ ROOT, LINKS = '3D/3dmodel.model', '3D/_rels/3dmodel.model.rels'
 PICTURE, SMALL_PICTURE = 'Metadata/plate_1.png', 'Metadata/plate_1_small.png'
 BRIM_EARS = 'Metadata/brim_ear_points.txt'
 PER_OBJECT = BRIM_EARS, 'Metadata/layer_heights_profile.txt'
+SEQUENCE, LAYERS = 'Metadata/filament_sequence.json', 'Metadata/custom_gcode_per_layer.xml'  # these have a part for each plate
 OBJECT = r'<object id=.*?</object>'  # one object in MODEL
+PLATE = r'<plate>.*?</plate>'
 KEPT = 'enable_support', 'support_type', 'brim_type'  # settings a model may keep from its own file
 
 
@@ -41,14 +45,127 @@ def shade(colour):
     return name if distance[name] <= 60 else ''
 
 
-def read(source):
-    """Return the files inside a saved project."""
+def read(source, pick=None):
+    """Return the files inside a saved project, or only what 'pick' names of it: a plate, and the objects on that."""
     with ZipFile(source) as src:
         files = {name: src.read(name) for name in src.namelist()}
     if PROJECT not in files or MODEL not in files:
         raise ValueError(f'{source.name} has no print settings. Open it in Bambu Studio and save it as a project.')
     files[MODEL] = files[MODEL].decode()
-    return files
+    return keep(files, **pick) if pick else files
+
+
+def value(text, key):
+    found = re.search(rf'key="{key}" value="([^"]*)"', text)
+    return html.unescape(found[1]) if found else ''
+
+
+def plates(model):
+    """Return the plates that hold something: number, name and objects. An object is known by its number and that of its copy."""
+    names, found = {re.search(r'id="(\d+)"', own)[1]: value(own, 'name') for own in re.findall(OBJECT, model, re.S)}, []
+    for number, plate in enumerate(re.findall(PLATE, model, re.S), 1):
+        objects, seen = [], {}
+        for one in re.findall(r'<model_instance>.*?</model_instance>', plate, re.S):
+            name = names.get(value(one, 'object_id')) or 'Part'
+            seen[name] = seen.get(name, 0) + 1
+            objects.append({'id': f"{value(one, 'object_id')}:{value(one, 'instance_id')}", 'name': name + f' ({seen[name]})' * (seen[name] > 1)})
+        if objects:
+            found.append({'number': number, 'name': value(plate, 'plater_name') or f'Plate {number}', 'objects': objects})
+    return found
+
+
+@lru_cache(1000)
+def sizes(source, stamp):
+    """Return the number of plates and of objects in a file. The stamp makes sure that a changed file is read again."""
+    try:
+        with ZipFile(source) as z:
+            found = plates(z.read(MODEL).decode())
+    except Exception:  # find() and read() say what is wrong with it once it is printed
+        return 1, 1
+    return len(found), sum(len(plate['objects']) for plate in found)
+
+
+@lru_cache(8)
+def outline(source, stamp):
+    """Return the plates of a file. Each object also has the filaments it uses, and whether it is painted in several."""
+    files = read(source)
+    root, own, hexes = files[ROOT].decode(), {}, json.loads(files[PROJECT])['filament_colour']
+    for text in re.findall(OBJECT, files[MODEL], re.S):
+        number = re.search(r'id="(\d+)"', text)[1]
+        slots = sorted({int(slot) for slot in re.findall(r'key="extruder" value="([1-9]\d*)"', text)})
+        own[number] = {'slots': slots, 'hexes': [hexes[slot - 1] for slot in slots or [1] if slot <= len(hexes)],
+                       'painted': any(b'paint_color="' in files.get(path, b'') for path in used(root, {number})[1] | {ROOT})}
+    return [plate | {'objects': [one | own[one['id'].split(':')[0]] for one in plate['objects']]} for plate in plates(files[MODEL])]
+
+
+def used(root, numbers):
+    """Return the numbers of these objects and all that they are made of, and the files that hold their shapes."""
+    objects = {picture.attribute(tag, 'id'): body for tag, body in re.findall(r'<object ([^>]*)>(.*?)</object>', root, re.S)}
+    found, paths = list(numbers), set()
+    for number in found:  # it grows on the way
+        for tag in re.findall(r'<component ([^>]*)/>', objects.get(number, '')):
+            path, inner = picture.attribute(tag, 'p:path'), picture.attribute(tag, 'objectid')
+            if path:
+                paths.add(path.lstrip('/'))
+            elif inner not in found:
+                found.append(inner)
+    return set(found), paths
+
+
+def keep(files, plate, objects, **_):
+    """Return a project with nothing but these objects of one plate, at the same place on what is now its only plate."""
+    model, chosen = files[MODEL], set(objects)
+    known = next((one['objects'] for one in plates(model) if one['number'] == plate), [])
+    if not chosen or not chosen <= {one['id'] for one in known}:
+        raise ValueError('The 3MF file has changed since its parts were chosen. Remove this print and choose the parts again.')
+    numbers, all_plates, settings = {one.split(':')[0] for one in chosen}, re.findall(PLATE, model, re.S), json.loads(files[PROJECT])
+    # Bambu Studio lays the plates out in a square, with a fifth of a plate between them
+    across, down = (max(float(corner.split('x')[axis]) for corner in settings['printable_area']) * 1.2 for axis in (0, 1))
+    row, column = divmod(plate - 1, math.ceil(len(all_plates) ** .5))
+    root, copies = files[ROOT].decode(), {}
+    needed, paths = used(root, numbers)
+
+    def place(m):
+        number = picture.attribute(m[0], 'objectid')
+        copies[number] = copies.get(number, -1) + 1
+        if f'{number}:{copies[number]}' not in chosen:
+            return ''
+        where = picture.matrix(picture.attribute(m[0], 'transform'))
+        where[9], where[10] = where[9] - column * across, where[10] + row * down
+        return re.sub(r' transform="[^"]*"', '', m[0]).replace('<item ', f'<item transform="{" ".join(f"{x:.9g}" for x in where)}" ', 1)
+
+    root = re.sub(r'<item [^>]*/>', place, root)
+    root = re.sub(r'\s*<object ([^>]*)>.*?</object>', lambda m: m[0] if picture.attribute(m[1], 'id') in needed else '', root, flags=re.S)
+    left = {name: data for name, data in files.items() if not re.match(r'Metadata/((plate|top|pick)_|slice_info|cut_information)', name)
+            and (not name.startswith('3D/Objects/') or name in paths)}
+    if LINKS in left:
+        left[LINKS] = re.sub(r'\s*<Relationship [^>]*/>', lambda m: m[0] if picture.attribute(m[0], 'Target').lstrip('/') in left else '', files[LINKS].decode())
+    own = [(re.search(r'id="(\d+)"', text)[1], text) for text in re.findall(OBJECT, model, re.S)]
+    turn, seen = {str(n): str(k) for k, n in enumerate((n for n, (number, _) in enumerate(own, 1) if number in numbers), 1)}, {}
+    for name in PER_OBJECT:  # these count the objects from 1
+        if name in left:
+            left[name] = re.sub(r'^object_id=(\d+)(.*\n?)', lambda m: f'object_id={turn[m[1]]}{m[2]}' if m[1] in turn else '', left[name].decode(), flags=re.M)
+
+    def instance(m):
+        number = value(m[0], 'object_id')
+        if f"{number}:{value(m[0], 'instance_id')}" not in chosen:
+            return ''
+        seen[number] = seen.get(number, -1) + 1
+        return re.sub(r'(key="instance_id" value=")\d+', rf'\g<1>{seen[number]}', m[0])
+
+    text = re.sub(r'\s*<model_instance>.*?</model_instance>', instance, all_plates[plate - 1], flags=re.S)
+    text = re.sub(r'\s*<metadata key="\w*_file" [^>]*/>', '', text)  # pictures that show the whole plate
+    text = re.sub(r'(key="plater_id" value=")\d+', r'\g<1>1', text)
+    settings |= {key: settings[key][plate - 1:plate] or settings[key][:1] for key in ('wipe_tower_x', 'wipe_tower_y') if isinstance(settings.get(key), list)}
+    if SEQUENCE in left:
+        left[SEQUENCE] = json.dumps({'plate_1': json.loads(left[SEQUENCE]).get(f'plate_{plate}', {'sequence': []})})
+    if LAYERS in left:  # pauses and changes of colour at a height
+        left[LAYERS] = re.sub(PLATE, lambda m: re.sub(r'(<plate_info id=")\d+', r'\g<1>1', m[0]) if f'<plate_info id="{plate}"' in m[0] else '',
+                              left[LAYERS].decode(), flags=re.S)
+    objects = '\n'.join(text for number, text in own if number in numbers)
+    left = {name: data.encode() if isinstance(data, str) else data for name, data in left.items()}
+    return left | {ROOT: root.encode(), PROJECT: json.dumps(settings, indent=4),
+                   MODEL: f'<?xml version="1.0" encoding="UTF-8"?>\n<config>\n{objects}\n{text}\n</config>\n'}
 
 
 def object_names(model):
@@ -67,14 +184,14 @@ def name_objects(files, title):
     return files | {MODEL: re.sub(OBJECT, rename, files[MODEL], flags=re.S)}
 
 
-def recolour(source, colour):
+def recolour(source, colour, pick=None):
     """Return the files of a single-colour project with base.3mf's printer, preset and filaments, in the given colour."""
     slot, hex_colour = COLOURS[colour]
     with ZipFile(HERE / 'base.3mf') as base:
         settings = json.loads(base.read(PROJECT))
         plate = dict(re.findall(r'key="(filament_\w*map\w*)" value="([^"]*)"', base.read(MODEL).decode()))
     settings['filament_colour'][slot - 1] = settings['filament_multi_colour'][slot - 1] = hex_colour
-    files = read(source)
+    files = read(source, pick)
     files.pop('Metadata/slice_info.config', None)
     objects = files[MODEL]
     if (len(set(re.findall(r'key="extruder" value="([1-9]\d*)"', objects))) > 1
@@ -212,12 +329,12 @@ def arrange(files):
     return files | {MODEL: objects}, objects.count('<plate>')
 
 
-def estimate(source):
+def estimate(source, pick=None):
     """Slice one copy in the background and return (minutes, grams, whether its colours are fixed)."""
     try:
-        files, fixed = recolour(source, 'black'), False
+        files, fixed = recolour(source, 'black', pick), False
     except ValueError:  # a fixed-colour model is sliced as it was saved
-        files, fixed = read(source), True
+        files, fixed = read(source, pick), True
     try:
         sliced = studio('/slice', files)
     except Offline:
@@ -275,6 +392,6 @@ def with_picture(sliced):
     return result.getvalue(), files[PICTURE]
 
 
-def preview(source):
+def preview(source, plate=1):
     with ZipFile(source) as z:
-        return z.read('Metadata/plate_1.png')
+        return z.read(f'Metadata/plate_{plate}.png')

@@ -17,6 +17,8 @@ Print queue is a small self-hosted app for a one-person 3D printing shop. It col
 - **Sending:** "Buy label" opens the order in Shopify, and "Mark as sent" passes it on to Shopify.
 - **Stock, Filament and Models:** parts on the shelf, the grams left on each roll, and which file belongs to which SKU.
 - **Statistics:** best sellers, profit per product, and why prints fail.
+- **Plates and parts:** choose what to print of a file, for example one part that failed, or the plates of a 3MF one by one, each in its own colour.
+- **One-offs:** send any 3MF project to the bot with `/print`. It goes on the queue, and stays available on its own page and on the Models page.
 - **Discord bot:** new orders, bed photos, a Print button, printer problems with the buttons to answer them, and finished prints.
 
 ![The printer page, with the live camera and the controls](docs/printer.png)
@@ -83,7 +85,9 @@ The camera also needs `ffmpeg` on the PATH.
 
 **Shopify permissions:** `read_orders` and `read_products`. Shopify's ship-by dates and "Mark as sent" also need `read_merchant_managed_fulfillment_orders` and `write_merchant_managed_fulfillment_orders`.
 
-**Discord permissions in the channel:** View Channel, Send Messages, Embed Links and Attach Files. Only the owner of the Discord application can use the bot's buttons.
+**Discord permissions in the channel:** View Channel, Send Messages, Embed Links and Attach Files. Only the owner of the Discord application can use the bot's buttons and commands.
+
+**One-off files** are saved in the folder `One-offs` in the models folder, so the app needs to be able to write there. Discord sets the size limit of a file: 20 MB without Nitro. Put a bigger file in that folder yourself and add it on the Models page. Parts with more than one colour print with the settings of their file, so those have to be for your printer.
 
 **SKUs:** end a SKU with its colour, such as `CONTROLLER_STAND_black`. `models.csv` lists it once, without the colour. A colour in the variant title wins over the one in the SKU.
 

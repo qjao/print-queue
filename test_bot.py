@@ -626,6 +626,52 @@ async def scenario(folder):
     assert left('a') == 2 and sum(item['left'] for item in app.load_items()) == 2 and app.stock_left()[('GBA', 'black')] == 1
     assert list(page.buttons) == [*app.REASONS, 'Something failed'], list(page.buttons)
 
+    # a file sent with /print: kept, and on the queue once its parts and colour are chosen
+    app.LIBRARY, source = folder / 'library', next(app.LIBRARY.rglob('order 1115.3mf'))
+    app.LIBRARY.mkdir()
+    said = []
+
+    async def note(text, ephemeral): said.append(text)
+
+    async def send(name, data, user=7):
+        async def read(): return data
+        await robot.receive(types.SimpleNamespace(user=types.SimpleNamespace(id=user), delete_original_response=nothing, followup=types.SimpleNamespace(send=note),
+                                                  response=types.SimpleNamespace(defer=nothing, send_message=note)), types.SimpleNamespace(filename=name, read=read), 2)
+    count = len(chat.messages)
+    await send('kit.3mf', source.read_bytes(), user=8)
+    await send('kit.3mf', b'nothing')
+    assert 'owner' in said[0] and 'not a Bambu Studio project' in said[1] and len(chat.messages) == count and not list(app.LIBRARY.rglob('*.3mf'))
+    await send('my_kit.3mf', source.read_bytes())
+    asked, options = chat.messages[-1], chat.messages[-1].buttons['Plates and parts'].options
+    assert 'my kit' in asked.text and [option.value for option in options][:4] == ['1', '2', '3', '4'] and len(options) == 16, [option.label for option in options]
+    await click(robot, asked, 'Plates and parts', pick=['3', options[4].value])
+    assert 'which colour' in asked.text and 'Sky blue' in asked.buttons
+    await click(robot, asked, 'Black')
+    added = [item for item in app.load_items() if item['channel'] == 'oneoff']
+    assert [(item['left'], item['colour'], item['pick']['plate'], item['pieces']) for item in added] == [(2, 'black', 1, 1), (2, 'black', 3, 1)] and 'Added to the queue' in asked.text
+    await click(robot, asked, 'Choose more parts')
+    asked = chat.messages[-1]
+    await click(robot, asked, 'Plates and parts', pick=['4'])  # two colours, so there is nothing to ask
+    assert 'fixed colours' in asked.text, asked.text
+    await click(robot, asked, 'Choose more parts')
+    await click(robot, chat.messages[-1], 'Never mind')
+    assert chat.messages[-1] is asked
+    # from the queue message: only some parts of a line are still needed
+    await robot.check_orders()
+    queue = chat.messages[-1]
+    assert 'Added to the queue: One-off' in queue.text and 'Print 4 black' in queue.buttons and 'Choose parts' in queue.buttons, [queue.text, list(queue.buttons)]
+    await click(robot, queue, 'Choose parts')
+    asked = chat.messages[-1]
+    assert 'counts as done' in asked.text
+    await click(robot, asked, 'Plates and parts', pick=[asked.buttons['Plates and parts'].options[1].value])
+    lines = [item for item in app.load_items() if item['channel'] == 'oneoff' and item['pick']['plate'] == 4]
+    assert [(item['left'], item['pieces']) for item in lines] == [(0, 2), (2, 1)] or [(item['left'], item['pieces']) for item in lines] == [(2, 1), (0, 2)], lines
+    for item in added:
+        app.remove_item({'id': item['id']})
+    app.remove_item({'id': next(item['id'] for item in lines if item['left'])})
+    app.remove_item({'id': next(item['id'] for item in lines if not item['left'])})
+    robot.shown = app.left_to_print()
+
     # an order that is complete is told once, and again if a part of it turns out bad. So is what has to go today.
     app.here = lambda moment=None: moment.astimezone() if moment else app.datetime.now().astimezone().replace(hour=12)
     app.mark({'ids': ['a', 'b', 'c', 'd', 'e'], 'event': 'printed'})

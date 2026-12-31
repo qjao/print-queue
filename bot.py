@@ -8,6 +8,8 @@ prints, it stays without its buttons. Each print has a message of its own, with 
 photo of the bed takes the place of that picture, and there is a new message about the queue. Discord does not notify anyone
 of a change, so a short line with a link says when there is news, and removes itself. If the printer waits for an answer, the
 message of the print gets the printer's own buttons. Its requests for maintenance and complete orders get a message each.
+
+A 3MF file that the owner sends with /print goes on the queue too, once the bot knows which parts of it, and in what colour.
 """
 import asyncio
 import io
@@ -23,7 +25,7 @@ import discord
 import app
 import printer
 from app import PHOTO_AGE, REASONS, plain
-from bambu import CONFIG
+from bambu import COLOURS, CONFIG
 
 FORBIDDEN = 'I may not message you. Add the bot to a server that you are on too, and allow private messages from its members.'
 RIGHTS = {'view_channel': 'View Channel', 'send_messages': 'Send Messages', 'embed_links': 'Embed Links', 'attach_files': 'Attach Files'}
@@ -60,6 +62,8 @@ def describe(item, printing):
         parts.append(send_by(item))
     if not item['found']:
         parts.append('⚠️ no model linked')
+    if (item['plates'] or 1) > 1:
+        parts.append(f"⚠️ {item['plates']} plates, so choose first which parts to print")
     if printing:
         parts.append(f'🖨️ {printing} printing now')
     elif item['events'] and item['events'][-1]['event'] == 'opened':
@@ -84,9 +88,12 @@ class Bot(discord.Client):
         self.seen, self.online = None, time.time()  # what the bot last said about the printer: 'busy', 'idle' or nothing yet
         self.actions = {'print': self.print, 'stock': self.use_stock, 'photo': self.look, 'failed': self.failed,
                         'failedparts': self.parts_failed, 'allgood': self.all_good, 'why': self.why, 'pause': self.pause, 'answer': self.answer,
-                        'skip': self.ask_skip, 'skipask': self.confirm_skip, 'skipnow': self.skip, 'stop': self.ask_stop, 'stopnow': self.stop}
+                        'skip': self.ask_skip, 'skipask': self.confirm_skip, 'skipnow': self.skip, 'stop': self.ask_stop, 'stopnow': self.stop,
+                        'parts': self.which_item, 'partsof': self.ask_parts, 'pick': self.parts_chosen, 'colour': self.add_parts, 'more': self.more_parts,
+                        'nothing': self.close}
         self.commands = discord.app_commands.CommandTree(self)
         self.commands.command(name='queue', description='Show the queue, the print in progress and a photo')(self.show_queue)
+        self.commands.command(name='print', description='Put a 3MF file on the print queue')(self.receive)
 
     async def setup_hook(self):
         info = await self.application_info()
@@ -446,9 +453,10 @@ class Bot(discord.Client):
             text.append(f'… and {len(lines) - 20} more. The queue page shows all.')
         groups = {}
         for item in [] if busy else items:
-            if item['found']:
+            if item['found'] and item['plates'] == 1:
                 groups.setdefault(item['colour'] or item['id'], []).append(item)
         groups = list(groups.values())
+        several = [item['id'] for item in ([] if busy else items) if item['found'] and item['pieces'] > 1]
         stock = [item for item in (fresh if busy else items) if item['stock']]
         if busy:
             report = self.machine.report()
@@ -467,12 +475,13 @@ class Bot(discord.Client):
                 text += filter(None, [app.advice(groups), ask])
         text += [age] * bool(age)
         number = self.note(heading, {'all': new, 'print': [[item['id'] for item in group] for group in groups],
-                                     'stock': [item['id'] for item in stock], 'extra': extra, 'record': record}, taken)
+                                     'stock': [item['id'] for item in stock], 'extra': extra, 'record': record, 'several': several}, taken)
         # Without a photo nobody can see whether the bed is clear, so nothing can be pressed then.
         buttons = [(f"Print {sum(item['left'] for item in group)} {group[0]['colour']}" if group[0]['colour'] else f"Print {group[0]['label']}",
                     f'print:{number}:{n}', 'green', not isinstance(photo, discord.File)) for n, group in enumerate(groups[:12])]
         buttons += [(f"Use {min(item['left'], item['stock'])} from stock: {item['label']}, {item['colour']}", f'stock:{number}:{n}', 'blurple')
                     for n, item in enumerate(stock[:8])]
+        buttons += [('Choose parts', f'parts:{number}', 'grey')] * bool(several)
         if trouble:
             buttons += [(printer.LABELS[answer], f"answer:{answer}:{trouble['code']}", 'green') for answer in trouble['answers']]
         if job:
@@ -507,6 +516,19 @@ class Bot(discord.Client):
             await self.remove(message)
         self.remember('asked', await self.offer('📋 The queue', None))
 
+    @discord.app_commands.describe(file='A project from Bambu Studio or MakerWorld, as a 3MF file', copies='How many to print')
+    async def receive(self, interaction: discord.Interaction, file: discord.Attachment, copies: discord.app_commands.Range[int, 1, 50] = 1):
+        if interaction.user.id != self.boss:
+            return await interaction.response.send_message('This bot only works for its owner.', ephemeral=True)
+        await interaction.response.defer(ephemeral=True)
+        try:
+            sku = await to_thread(app.add_one_off, file.filename, await file.read())
+            name = next(row['product'] for row in app.read_list() if row['sku'] == sku)
+            await self.ask_parts(None, self.note(f'🧩 {name}', {'sku': sku, 'copies': copies}))
+        except Exception as e:
+            return await interaction.followup.send(f'⚠️ {self.explain(e)}', ephemeral=True)
+        await interaction.delete_original_response()
+
     async def on_interaction(self, interaction):
         if interaction.type is not discord.InteractionType.component:
             return
@@ -529,6 +551,84 @@ class Bot(discord.Client):
     async def look(self, message, number, ask=ASK, fresh=True):
         entry = self.offered(number)
         await self.offer(entry['heading'], entry['all'], message, entry['extra'], '' if entry.get('record') else ask, fresh=fresh)
+
+    # Choosing what to print of a file: which parts, and for a file that was sent here also the colour
+
+    async def which_item(self, message, number):
+        """Ask of which print in the queue only some parts are wanted."""
+        ids = self.offered(number)['several']
+        items = [item for item in await to_thread(app.load_items) if item['id'] in ids and item['left']]
+        if not items:
+            raise ValueError('These are already printed.')
+        numbers = [str(self.note(f"🧩 {item['order_name']}: {item['label'] or item['title']}", {'item': item['id'], 'copies': item['left']})) for item in items]
+        if len(items) == 1:
+            return await self.ask_parts(None, numbers[0])
+        await self.send('**🧩 Of which print do you want to choose the parts?**', [('Never mind', 'nothing', 'grey')], choice=(
+            'partsof', 'Print', [(f"{item['label'] or item['title']} · {item['order_name']}", n) for item, n in zip(items, numbers)], False))
+
+    @staticmethod
+    def parts(entry):
+        return app.get_parts({key: entry[key] for key in ('item', 'sku') if key in entry})
+
+    async def ask_parts(self, message, number):
+        """Ask which plates and parts to print, unless there is only one."""
+        entry = self.offered(number)
+        plates = (await to_thread(self.parts, entry))['plates']
+        single = [(one['name'], f"{plate['number']}/{one['id'].replace(':', '.')}") for plate in plates if len(plate['objects']) > 1 for one in plate['objects']]
+        if len(plates) == 1 and not single:
+            return await self.parts_chosen(message, number, str(plates[0]['number']))
+        whole = [(f"All of {plate['name']}: {', '.join(one['name'] for one in plate['objects'])}", str(plate['number'])) for plate in plates]
+        if len(plates) > 1:
+            names = {plate['number']: plate['name'] for plate in plates}
+            single = [(f"{names[int(value.split('/')[0])]}, only {name}", value) for name, value in single]
+        options = whole + single
+        text = 'What do you want to print? Pick one or more, then click beside the list.' + (
+            ' What you do not pick counts as done.' if 'item' in entry else ' Each plate becomes a print of its own.' if len(plates) > 1 else '')
+        if len(options) > 25:
+            text += f'\n⚠️ Discord shows 25 of the {len(options)} choices. The queue page shows them all.'
+        await self.send(f"**{entry['heading']}**\n{text}", [('Never mind', 'nothing', 'grey')], message=message, choice=(f'pick:{number}', 'Plates and parts', options, True))
+
+    async def parts_chosen(self, message, number, *values):
+        entry, chosen = self.offered(number), {}
+        found = await to_thread(self.parts, entry)
+        for plate in found['plates']:
+            ids = [one['id'] for one in plate['objects']]
+            wanted = ids if str(plate['number']) in values else [one for one in ids if f"{plate['number']}/{one.replace(':', '.')}" in values]
+            if wanted:
+                chosen[plate['number']] = [one for one in plate['objects'] if one['id'] in wanted]
+        picks = [{'plate': plate, 'objects': [one['id'] for one in objects]} for plate, objects in chosen.items()]
+        free = [plate for plate, objects in chosen.items() if not app.fixed(objects)]
+        warning = '' if len(free) == len(picks) or not found['printer'] else (
+            f"\n⚠️ What has more than one colour is set up for {found['printer']}. Open it in Bambu Studio and change the printer before you print it.")
+        for pick in picks if 'sku' in entry else ():
+            if pick['plate'] not in free:
+                pick['colour'] = ''
+        more = 'sku' in entry and sum(len(plate['objects']) for plate in found['plates']) > 1
+        number = self.note(entry['heading'], {key: entry[key] for key in ('item', 'sku', 'copies') if key in entry} | {
+            'picks': picks, 'free': free, 'warning': warning, 'more': more})
+        if 'item' in entry or not free:
+            return await self.add_parts(message, number)
+        loaded = {slot['colour'] for slot in self.machine.slots() if slot['ready']} if self.machine else set()
+        names = ', '.join(one['name'] for plate in free for one in chosen[plate])
+        await self.send(f"**{entry['heading']}**\nIn which colour? Green ones are loaded in the printer.\n{names[:1000]}{warning}", [
+            *((colour.capitalize(), f'colour:{number}:{colour}', 'green' if colour in loaded else 'grey') for colour in list(COLOURS)[:22]),
+            *[('As saved in the file', f'colour:{number}:', 'grey')] * (not found['printer']), ('Never mind', 'nothing', 'grey')], message=message)
+
+    async def add_parts(self, message, number, colour=''):
+        entry = self.offered(number)
+        picks = [pick | ({'colour': colour} if pick['plate'] in entry['free'] and 'sku' in entry else {}) for pick in entry['picks']]
+        added = (await to_thread(app.add_item, {'picks': picks, 'copies': entry['copies'], 'replace': 'item' in entry} | (
+            {'from': entry['item']} if 'item' in entry else {'sku': entry['sku']})))['ids']
+        lines = [f"{item['left']} × {item['label'] or item['title']}, {item['colour'] or 'fixed colours'}" for item in await to_thread(app.load_items) if item['id'] in added]
+        await self.send('\n'.join([f"**{entry['heading']}**", '➕ Added to the queue:', *lines[:30]]) + entry['warning'],
+                        [('Choose more parts', f'more:{number}', 'grey')] * entry['more'], message=message)
+
+    async def more_parts(self, message, number):
+        entry = self.offered(number)
+        await self.ask_parts(None, self.note(entry['heading'], {'sku': entry['sku'], 'copies': entry['copies']}))
+
+    async def close(self, message):
+        await self.remove(message)
 
     async def use_stock(self, message, number, n):
         await to_thread(app.mark, {'ids': [self.offered(number)['stock'][int(n)]], 'event': 'stock'})
