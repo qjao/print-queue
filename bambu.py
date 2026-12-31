@@ -248,6 +248,23 @@ def converts(saved):
     return 0 < len(kinds) <= len(ours) and kinds == ours[:len(kinds)]
 
 
+def free_spot(files):
+    """Return where to put the wipe tower so that it stays as far from the parts and the edges of the bed as it can."""
+    size, brim, bed, boxes = 42, 3, [max(float(corner.split('x')[axis]) for corner in json.loads(files[PROJECT])['printable_area']) for axis in (0, 1)], []
+    # shortcut: towers came out up to 40 mm wide with their brim. Raise the size if one with more colours is wider
+    for points, _ in picture.meshes(files, ROOT, files[MODEL]):
+        across, back, _ = zip(*points)
+        boxes.append((min(across), min(back), max(across), max(back)))
+
+    def gap(spot):
+        x, y = spot
+        edges = min(x, y, bed[0] - x - size, bed[1] - y - size)
+        return min([edges, *(max(left - x - size, x - right, front - y - size, y - back) for left, front, right, back in boxes)])
+
+    x, y = max(itertools.product(*(range(1, int(side) - size, 3) for side in bed)), key=gap)
+    return {'wipe_tower_x': [str(x + brim)], 'wipe_tower_y': [str(y + brim)]}
+
+
 def as_saved(source, pick=None):
     """Return a project in its own colours. If it was saved for another printer, it gets the shop's printer and preset where that is possible."""
     files = read(source, pick)
@@ -262,7 +279,6 @@ def as_saved(source, pick=None):
     # Keep everything as far from the middle of the bed as it was
     x, y = (max(float(corner.split('x')[axis]) for corner in base['printable_area']) / 2
             - max(float(corner.split('x')[axis]) for corner in saved['printable_area']) / 2 for axis in (0, 1))
-    settings |= {key: [f'{float(saved[key][0]) + move:g}'] for key, move in (('wipe_tower_x', x), ('wipe_tower_y', y)) if saved.get(key)}
 
     def shift(m):
         where = picture.matrix(picture.attribute(m[0], 'transform'))
@@ -271,7 +287,9 @@ def as_saved(source, pick=None):
 
     # Printing one object after the other needs space around each, and how much depends on the printer
     model = re.sub(r'\s*<metadata key="print_sequence" [^>]*/>', '', files[MODEL])
-    return files | {MODEL: model, PROJECT: json.dumps(settings, indent=4), ROOT: re.sub(r'<item [^>]*/>', shift, files[ROOT].decode()).encode()}
+    files |= {MODEL: model, PROJECT: json.dumps(settings), ROOT: re.sub(r'<item [^>]*/>', shift, files[ROOT].decode()).encode()}
+    # The saved spot of the wipe tower can be on top of a part: a file that prints one object after the other does not use it
+    return files | {PROJECT: json.dumps(settings | free_spot(files), indent=4)}
 
 
 def profile(settings):

@@ -115,6 +115,14 @@ with tempfile.TemporaryDirectory() as folder:
     bambu.save(other_bed | {bambu.PROJECT: json.dumps(moved | {'printer_settings_id': ours['printer_settings_id']})}, foreign)
     assert json.loads(bambu.as_saved(foreign)[bambu.PROJECT])['print_settings_id'] == 'Theirs'  # already for the shop's printer, so it stays as it is
     used = bambu.details(bambu.studio('/slice', bambu.as_saved(kit, whole)))[2]
+    # its wipe tower goes to a free spot, although the saved one is on top of a part
+    x, y = after[0]
+    bambu.save(other_bed | {bambu.PROJECT: json.dumps(moved | {'wipe_tower_x': [f'{x + 47:g}'], 'wipe_tower_y': [f'{y + 32:g}']})}, foreign)
+    changed = bambu.as_saved(foreign)
+    tower = [float(json.loads(changed[bambu.PROJECT])[key][0]) for key in ('wipe_tower_x', 'wipe_tower_y')]
+    for points, _ in bambu.picture.meshes(changed, bambu.ROOT, changed[bambu.MODEL]):
+        assert any(max(p[n] for p in points) < tower[n] or min(p[n] for p in points) > tower[n] + 35 for n in (0, 1)), tower
+    assert bambu.picture.attribute('<component p:path="/A &amp; B.model"/>', 'p:path') == '/A & B.model'
     assert len(list(filter(None, used))) == 2, used
 
     # painted all over in one filament is one colour, and can be recoloured. Painted in part is not

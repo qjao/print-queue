@@ -1,4 +1,5 @@
 """Draws a plate, for sliced files that Bambu Studio left without a picture: on the server it has no graphics while it slices."""
+import html
 import re
 import struct
 import zlib
@@ -18,7 +19,7 @@ def move(points, m):
 
 def attribute(tag, name):
     found = re.search(rf'\b{name}="([^"]*)"', tag)
-    return found[1] if found else ''
+    return html.unescape(found[1]) if found else ''
 
 
 def meshes(files, root, settings):
